@@ -94,6 +94,12 @@ class Discovery(private val context: android.content.Context) {
         emitPeers()
     }
 
+    /** Mulai ulang pencarian UDP agresif dari awal (tap KIRIM / Cari HP Lagi). */
+    fun restartUdp(deviceName: String) {
+        stopUdp()
+        startUdp(deviceName)
+    }
+
     fun stopUdp() {
         if (!udpRunning) return
         udpRunning = false

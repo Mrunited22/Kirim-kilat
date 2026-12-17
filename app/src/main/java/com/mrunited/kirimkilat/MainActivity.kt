@@ -11,6 +11,12 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.net.wifi.WifiManager
+import android.location.LocationManager
+import android.content.Context
 import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.View
@@ -37,6 +43,24 @@ class MainActivity : Activity() {
     private lateinit var fileBox: TextView
     private lateinit var progress: ProgressBar
     private lateinit var nameEdit: EditText
+    private lateinit var searchBanner: TextView
+    private lateinit var scrollView: ScrollView
+    private var peerCount = 0
+    private var searching = false
+    private var searchStartMs = 0L
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val searchTicker = object : Runnable {
+        override fun run() {
+            if (!searching) return
+            val sec = ((System.currentTimeMillis() - searchStartMs) / 1000).toInt()
+            val dots = ".".repeat(sec % 4)
+            searchBanner.text = if (peerCount > 0)
+                "✅ $peerCount HP tujuan ditemukan di bawah, tap namanya untuk kirim."
+            else
+                "🔎 Mencari HP tujuan$dots (${sec} detik)\nPenerima harus tap TERIMA FILE. WiFi menyala, izin lokasi/terdekat diizinkan."
+            uiHandler.postDelayed(this, 500)
+        }
+    }
 
     private val selected = mutableListOf<SendItem>()
     private var discovery: Discovery? = null
@@ -52,6 +76,10 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         buildUi()
         requestNeededPermissions()
+        // Langsung mencari sejak aplikasi dibuka, jadi HP tujuan sudah
+        // muncul sebelum user tap KIRIM (dulu pencarian baru mulai
+        // setelah tap dan statusnya di bawah layar, terasa diam).
+        startDiscovery()
         log("Selamat datang di KirimKilat.\nPilih file lalu tap HP tujuan, atau tap TERIMA bila mau menerima.")
     }
 
@@ -126,6 +154,16 @@ class MainActivity : Activity() {
         root.addView(bigButton("📥  TERIMA FILE", Color.parseColor("#27AE60")) { startReceive() })
         root.addView(bigButton("💻  KE LAPTOP / DARI BROWSER", Color.parseColor("#8E44AD")) { startLaptop() })
 
+        // Banner status pencarian: selalu terlihat di dekat tombol besar.
+        searchBanner = label("🔎 Menyiapkan pencarian HP tujuan…", 15f, true)
+        searchBanner.setPadding(dp(12), dp(12), dp(12), dp(12))
+        val bannerBg = GradientDrawable()
+        bannerBg.cornerRadius = dp(14).toFloat()
+        bannerBg.setColor(Color.parseColor("#FEF9E7"))
+        bannerBg.setStroke(dp(2), Color.parseColor("#F1C40F"))
+        searchBanner.background = bannerBg
+        root.addView(searchBanner)
+
         root.addView(label("Pilih file per kategori:", 15f, true))
         val row1 = LinearLayout(this); row1.orientation = LinearLayout.HORIZONTAL
         row1.addView(smallButton("🖼 Foto") { pickFiles(arrayOf("image/*")) })
@@ -178,6 +216,7 @@ class MainActivity : Activity() {
         root.addView(row5)
 
         val scroll = ScrollView(this)
+        scrollView = scroll
         scroll.addView(root)
         setContentView(scroll)
     }
@@ -324,13 +363,53 @@ class MainActivity : Activity() {
     // ---------- kirim ----------
     private fun startSendFlow() {
         if (selected.isEmpty()) {
-            log("Pilih file dulu bro, pakai tombol kategori di bawah, baru tap KIRIM.")
-            toast("Pilih file dulu ya")
+            toast("Pilih file dulu ya bro")
+            searchBanner.text = "⚠️ Belum ada file dipilih. Pilih file pakai tombol kategori di bawah, baru tap KIRIM FILE."
+            log("Pilih file dulu, pakai tombol kategori di bawah, baru tap KIRIM.")
             return
         }
-        log("Mencari HP tujuan… Pastikan HP penerima sudah tap TERIMA FILE.\n" +
-            "Jalur 1: WiFi yang sama. Jalur 2: WiFi Direct. Bila tidak ketemu, pakai Hotspot + QR di HP penerima lalu Masukkan Kode di sini.")
-        startDiscovery()
+        // Reaksi jelas seketika: banner, toast, pencarian agresif ulang,
+        // gulir ke daftar HP, dan panduan bila belum ada HP tujuan.
+        requestNeededPermissions()
+        toast("Mencari HP tujuan…")
+        startDiscovery(restart = true)
+        scrollView.post { scrollView.smoothScrollTo(0, peerBox.top) }
+        if (peerCount == 0) showNoPeerGuide()
+        else log("$peerCount HP tujuan ditemukan. Tap nama HP-nya di daftar untuk mengirim ${selected.size} file.")
+    }
+
+    private fun showNoPeerGuide() {
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val wifiOn = wifi?.isWifiEnabled == true
+        val loc = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val locOn = try {
+            loc?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
+                loc?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+        } catch (e: Exception) { true }
+        val permOk = if (Build.VERSION.SDK_INT >= 33)
+            checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+        else
+            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val checks = StringBuilder()
+        checks.append(if (wifiOn) "✅ WiFi menyala\n" else "❌ WiFi MATI — nyalakan WiFi di kedua HP\n")
+        checks.append(if (locOn) "✅ Lokasi menyala\n" else "❌ Lokasi mati — Android butuh lokasi menyala untuk WiFi Direct\n")
+        checks.append(if (permOk) "✅ Izin menemukan HP terdekat diizinkan\n" else "❌ Izin belum diizinkan — izinkan saat diminta\n")
+        AlertDialog.Builder(this)
+            .setTitle("Belum Ada HP Tujuan")
+            .setMessage(
+                "Pencarian sedang jalan terus di latar. Langkahnya:\n\n" +
+                "1. Di HP penerima, buka KirimKilat lalu tap TERIMA FILE.\n" +
+                "2. Paling gampang: dua HP di WiFi rumah yang sama.\n" +
+                "3. Tanpa WiFi rumah: penerima tap Hotspot + QR, pengirim gabung WiFi itu lalu tap Masukkan Kode.\n\n" +
+                checks.toString() +
+                "\nTutup panduan ini, daftar HP akan muncul sendiri begitu ketemu."
+            )
+            .setPositiveButton("Cari Terus") { _, _ -> startDiscovery(restart = true) }
+            .setNeutralButton("Masukkan Kode") { _, _ -> manualConnect() }
+            .setNegativeButton("Pengaturan WiFi") { _, _ ->
+                try { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) } catch (e: Exception) { }
+            }
+            .show()
     }
 
     private fun ensureDiscovery(): Discovery {
@@ -343,16 +422,21 @@ class MainActivity : Activity() {
         return discovery!!
     }
 
-    private fun startDiscovery() {
+    private fun startDiscovery(restart: Boolean = false) {
         val d = ensureDiscovery()
-        d.startUdp(deviceName())
+        if (restart) d.restartUdp(deviceName()) else d.startUdp(deviceName())
         d.startWifiDirect(deviceName())
+        searching = true
+        searchStartMs = System.currentTimeMillis()
+        uiHandler.removeCallbacks(searchTicker)
+        uiHandler.post(searchTicker)
     }
 
     private fun showPeers(peers: List<Peer>) {
+        peerCount = peers.size
         peerBox.removeAllViews()
         if (peers.isEmpty()) {
-            peerBox.addView(label("Belum ada HP ditemukan. Penerima sudah tap TERIMA?", 14f))
+            peerBox.addView(label("🔎 Sedang mencari… Belum ada HP ditemukan. Penerima sudah tap TERIMA FILE? Banner kuning di atas menunjukkan lama pencarian.", 14f))
             return
         }
         for (peer in peers) {
@@ -536,6 +620,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        searching = false
+        uiHandler.removeCallbacks(searchTicker)
         discovery?.stopUdp()
         discovery?.stopWifiDirect()
         discovery?.stopHotspot()
