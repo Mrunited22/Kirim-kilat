@@ -7,3 +7,13 @@ buildscript {
     }
 }
 allprojects { repositories { google(); mavenCentral() } }
+
+gradle.buildFinished { result ->
+    if (result.failure != null) {
+        def sw = new StringWriter()
+        result.failure.printStackTrace(new PrintWriter(sw))
+        sw.toString().readLines().take(80).each { line ->
+            println "::error::BUILDFAIL ${line}"
+        }
+    }
+}
