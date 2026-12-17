@@ -29,6 +29,15 @@ object History {
         return prefs.getString("device_name", null) ?: android.os.Build.MODEL ?: "HP Saya"
     }
 
+    fun setLastReceived(context: Context, sender: String, fileRel: String) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("last_sender", sender).putString("last_file_rel", fileRel).apply()
+    }
+    fun lastSender(context: Context): String =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("last_sender", "") ?: ""
+    fun lastFileRel(context: Context): String =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("last_file_rel", "") ?: ""
+
     fun setDeviceName(context: Context, name: String) {
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
             .edit().putString("device_name", name).apply()

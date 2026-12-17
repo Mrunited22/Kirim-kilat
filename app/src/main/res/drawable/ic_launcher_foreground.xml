@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- dokumen/file putih -->
+    <path android:fillColor="#FFFFFF" android:strokeColor="#1A5276" android:strokeWidth="2.5"
+        android:pathData="M34,26 L60,26 L74,40 L74,82 L34,82 Z" />
+    <path android:fillColor="#D6EAF8" android:strokeColor="#1A5276" android:strokeWidth="2"
+        android:pathData="M60,26 L60,40 L74,40 Z" />
+    <!-- petir kilat kuning di atas file -->
+    <path android:fillColor="#F7DC6F" android:strokeColor="#B7950B" android:strokeWidth="2"
+        android:pathData="M58,34 L42,60 L52,60 L46,78 L66,50 L55,50 Z" />
+    <!-- panah kirim biru -->
+    <path android:fillColor="#2471A3"
+        android:pathData="M64,84 L84,84 L84,78 L96,88 L84,98 L84,92 L64,92 Z" />
+</vector>
