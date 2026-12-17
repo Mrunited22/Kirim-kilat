@@ -31,14 +31,11 @@ dependencies {
 }
 
 tasks.configureEach { t ->
-    t.logging.addStandardErrorListener { line ->
+    def listener = { line ->
         if (line.contains('e: ') || line.contains('error:')) {
             println "::error::KOTLIN ${line}"
         }
-    }
-    t.logging.addStandardOutputListener { line ->
-        if (line.contains('e: ') || line.contains('error:')) {
-            println "::error::KOTLIN ${line}"
-        }
-    }
+    } as org.gradle.api.logging.StandardOutputListener
+    t.logging.addStandardErrorListener(listener)
+    t.logging.addStandardOutputListener(listener)
 }
