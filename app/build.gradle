@@ -30,12 +30,3 @@ dependencies {
     implementation 'com.google.zxing:core:3.5.3'
 }
 
-tasks.configureEach { t ->
-    def listener = { line ->
-        if (line.contains('e: ') || line.contains('error:')) {
-            println "::error::KOTLIN ${line}"
-        }
-    } as org.gradle.api.logging.StandardOutputListener
-    t.logging.addStandardErrorListener(listener)
-    t.logging.addStandardOutputListener(listener)
-}

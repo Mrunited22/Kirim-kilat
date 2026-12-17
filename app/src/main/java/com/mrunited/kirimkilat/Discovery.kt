@@ -7,7 +7,7 @@ import android.content.IntentFilter
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pManager
-import android.net.wps.WpsInfo
+import android.net.wifi.WpsInfo
 import android.os.Build
 import android.os.Handler
 import android.os.Looper

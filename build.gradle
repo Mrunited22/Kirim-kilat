@@ -8,10 +8,3 @@ buildscript {
 }
 allprojects { repositories { google(); mavenCentral() } }
 
-gradle.buildFinished { result ->
-    def t = result.failure
-    while (t != null) {
-        println "::error::CAUSE ${t.class.name}: ${t.message}"
-        t = t.cause
-    }
-}
