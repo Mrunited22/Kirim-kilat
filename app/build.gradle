@@ -29,3 +29,16 @@ dependencies {
     implementation 'androidx.documentfile:documentfile:1.0.1'
     implementation 'com.google.zxing:core:3.5.3'
 }
+
+tasks.configureEach { t ->
+    t.logging.addStandardErrorListener { line ->
+        if (line.contains('e: ') || line.contains('error:')) {
+            println "::error::KOTLIN ${line}"
+        }
+    }
+    t.logging.addStandardOutputListener { line ->
+        if (line.contains('e: ') || line.contains('error:')) {
+            println "::error::KOTLIN ${line}"
+        }
+    }
+}
