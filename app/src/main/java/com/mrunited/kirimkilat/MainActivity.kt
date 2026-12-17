@@ -1,80 +1,52 @@
 package com.mrunited.kirimkilat
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.provider.Settings
-import android.net.wifi.WifiManager
-import android.location.LocationManager
-import android.content.Context
-import android.provider.OpenableColumns
-import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
-import android.content.ContentUris
-import android.graphics.drawable.RippleDrawable
-import android.content.res.ColorStateList
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.webkit.MimeTypeMap
-import android.widget.FrameLayout
-import androidx.core.content.FileProvider
-import java.io.File
-import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.documentfile.provider.DocumentFile
+import androidx.core.content.FileProvider
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * KirimKilat — kirim file antar HP tanpa internet, simple dan powerful.
- * Sambungan berlapis: satu WiFi (UDP+TCP) -> WiFi Direct -> hotspot + QR.
+ * KirimKilat — sesimple SHAREit.
+ * Layar utama cuma KIRIM / TERIMA. Semua keribetan (IP, hotspot, QR)
+ * disembunyikan di menu kecil "Tidak ketemu? Cara lain".
  */
 class MainActivity : Activity() {
 
-    private lateinit var status: TextView
-    private lateinit var peerBox: LinearLayout
-    private lateinit var fileBox: TextView
-    private lateinit var progress: ProgressBar
-    private lateinit var nameEdit: EditText
-    private lateinit var searchBanner: TextView
-    private lateinit var scrollView: ScrollView
-    private var peerCount = 0
-    private var searching = false
-    private var searchStartMs = 0L
-    private val uiHandler = Handler(Looper.getMainLooper())
-    private val searchTicker = object : Runnable {
-        override fun run() {
-            if (!searching) return
-            val sec = ((System.currentTimeMillis() - searchStartMs) / 1000).toInt()
-            val dots = ".".repeat(sec % 4)
-            searchBanner.text = if (peerCount > 0)
-                "✅ $peerCount HP tujuan ditemukan di bawah, tap namanya untuk kirim."
-            else
-                "🔎 Mencari HP tujuan$dots (${sec} detik)\nPenerima harus tap TERIMA FILE. WiFi menyala, izin lokasi/terdekat diizinkan."
-            uiHandler.postDelayed(this, 500)
-        }
-    }
-
+    private lateinit var frame: FrameLayout
+    private lateinit var screenBox: FrameLayout
     private lateinit var overlay: LinearLayout
     private lateinit var ovTitle: TextView
     private lateinit var ovAnim: TextView
@@ -83,239 +55,690 @@ class MainActivity : Activity() {
     private lateinit var ovBar: ProgressBar
     private lateinit var ovButtons: LinearLayout
     private var ovAnimator: ObjectAnimator? = null
-    private var lastSender = ""
-    private var lastFiles: List<IncomingFile> = emptyList()
+    private val pulseAnimators = mutableListOf<ObjectAnimator>()
 
-    private val selected = mutableListOf<SendItem>()
+    private enum class Screen { HOME, PICK, RADAR, RECEIVE }
+    private var screen = Screen.HOME
+
+    private val selectedPaths = linkedSetOf<String>()          // path file/folder tercentang
+    private val selectedSaf = mutableListOf<SendItem>()        // dari file manager HP (cadangan)
+    private var currentDir: File? = null                       // null = daftar folder utama
+    private lateinit var pickList: LinearLayout
+    private lateinit var pickTitle: TextView
+    private lateinit var pickCount: Button
+
+    private var peers: List<Peer> = emptyList()
+    private lateinit var radarPeers: LinearLayout
+    private lateinit var radarStatus: TextView
+
     private var discovery: Discovery? = null
     private var receiver: Receiver? = null
     private var httpShare: HttpShare? = null
     @Volatile private var receiving = false
+    private var lastSender = ""
+    private var lastFiles: List<IncomingFile> = emptyList()
 
-    private val REQ_FILES = 10
-    private val REQ_FOLDER = 11
-    private val REQ_PERM = 12
+    private val REQ_SAF = 20
+    private val REQ_PERM = 21
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        buildUi()
-        requestNeededPermissions()
-        // Langsung mencari sejak aplikasi dibuka, jadi HP tujuan sudah
-        // muncul sebelum user tap KIRIM (dulu pencarian baru mulai
-        // setelah tap dan statusnya di bawah layar, terasa diam).
-        startDiscovery()
-        log("Selamat datang di KirimKilat.\nPilih file lalu tap HP tujuan, atau tap TERIMA bila mau menerima.")
+        frame = FrameLayout(this)
+        screenBox = FrameLayout(this)
+        frame.addView(screenBox)
+        buildOverlay()
+        frame.addView(overlay, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        setContentView(frame)
+        showHome()
     }
 
-    // ---------- UI ----------
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    override fun onBackPressed() {
+        when {
+            overlay.visibility == View.VISIBLE -> hideOverlay()
+            screen == Screen.PICK && currentDir != null -> { currentDir = currentDir?.parentFile?.takeIf { isInsideStorage(it) }; renderPick() }
+            screen != Screen.HOME -> showHome()
+            else -> super.onBackPressed()
+        }
+    }
 
-    /** Animasi pencet halus: tombol mengecil sedikit + ripple, tidak kaku. */
-    private fun addPressAnim(b: Button) {
-        b.setOnTouchListener { v, e ->
+    override fun onDestroy() {
+        super.onDestroy()
+        stopPulses()
+        discovery?.stopUdp(); discovery?.stopWifiDirect(); discovery?.stopHotspot()
+        receiver?.stop(); httpShare?.stop()
+    }
+
+    // ---------- gaya dasar ----------
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun pastel(): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(Color.parseColor("#D6EAF8"), Color.parseColor("#FDEBD0")))
+
+    private fun label(text: String, size: Float = 16f, bold: Boolean = false, color: String = "#263238"): TextView {
+        val t = TextView(this); t.text = text; t.textSize = size
+        t.setTextColor(Color.parseColor(color))
+        if (bold) t.typeface = Typeface.DEFAULT_BOLD
+        return t
+    }
+
+    private fun pressAnim(v: View) {
+        v.setOnTouchListener { view, e ->
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.96f).scaleY(0.96f)
+                MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.95f).scaleY(0.95f)
                     .setDuration(90).setInterpolator(DecelerateInterpolator()).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate()
-                    .scaleX(1f).scaleY(1f).setDuration(160)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> view.animate()
+                    .scaleX(1f).scaleY(1f).setDuration(170)
                     .setInterpolator(DecelerateInterpolator()).start()
             }
             false
         }
     }
 
-    private fun bigButton(text: String, color: Int, onClick: () -> Unit): Button {
-        val b = Button(this)
-        b.text = text
-        b.textSize = 20f
-        b.setTextColor(Color.WHITE)
-        b.typeface = Typeface.DEFAULT_BOLD
-        val bg = GradientDrawable()
-        bg.cornerRadius = dp(20).toFloat()
-        bg.setColor(color)
-        b.background = RippleDrawable(
-            ColorStateList.valueOf(Color.argb(70, 255, 255, 255)), bg, null)
-        addPressAnim(b)
-        b.setPadding(dp(16), dp(18), dp(16), dp(18))
-        val lp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-        lp.setMargins(0, dp(6), 0, dp(6))
-        b.layoutParams = lp
+    private fun bigButton(text: String, color: String, heightDp: Int = 84, onClick: () -> Unit): Button {
+        val b = Button(this); b.text = text; b.textSize = 24f
+        b.setTextColor(Color.WHITE); b.typeface = Typeface.DEFAULT_BOLD
+        val bg = GradientDrawable(); bg.cornerRadius = dp(26).toFloat()
+        bg.setColor(Color.parseColor(color))
+        b.background = RippleDrawable(ColorStateList.valueOf(Color.argb(80, 255, 255, 255)), bg, null)
+        pressAnim(b)
+        val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(heightDp))
+        lp.setMargins(dp(6), dp(10), dp(6), dp(10)); b.layoutParams = lp
         b.setOnClickListener { onClick() }
         return b
     }
 
-    private fun smallButton(text: String, onClick: () -> Unit): Button {
-        val b = Button(this)
-        b.text = text
-        b.textSize = 15f
-        val sbg = GradientDrawable()
-        sbg.cornerRadius = dp(14).toFloat()
-        sbg.setColor(Color.parseColor("#FFFFFF"))
-        sbg.setStroke(dp(1), Color.parseColor("#B0BEC5"))
-        b.background = RippleDrawable(
-            ColorStateList.valueOf(Color.argb(60, 46, 134, 193)), sbg, null)
-        addPressAnim(b)
-        val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        lp.setMargins(dp(3), dp(3), dp(3), dp(3))
-        b.layoutParams = lp
-        b.setOnClickListener { onClick() }
-        return b
-    }
-
-    private fun label(text: String, size: Float = 16f, bold: Boolean = false): TextView {
-        val t = TextView(this)
-        t.text = text
-        t.textSize = size
-        t.setTextColor(Color.parseColor("#263238"))
-        if (bold) t.typeface = Typeface.DEFAULT_BOLD
-        t.setPadding(0, dp(10), 0, dp(4))
+    private fun smallLink(text: String, onClick: () -> Unit): TextView {
+        val t = label(text, 14f, false, "#5D6D7E")
+        t.gravity = Gravity.CENTER; t.setPadding(dp(10), dp(14), dp(10), dp(14))
+        pressAnim(t); t.setOnClickListener { onClick() }
         return t
     }
 
-    private fun buildUi() {
-        val root = LinearLayout(this)
-        root.orientation = LinearLayout.VERTICAL
-        val grad = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.parseColor("#D6EAF8"), Color.parseColor("#FDEBD0"))
-        )
-        root.background = grad
-        root.setPadding(dp(20), dp(24), dp(20), dp(24))
+    private fun toast(msg: String) = runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+    private fun deviceName(): String = History.deviceName(this)
+    private fun fmtSize(bytes: Long): String = when {
+        bytes >= 1_000_000_000 -> String.format("%.2f GB", bytes / 1e9)
+        bytes >= 1_000_000 -> String.format("%.1f MB", bytes / 1e6)
+        bytes >= 1_000 -> String.format("%.0f KB", bytes / 1e3)
+        else -> "$bytes B"
+    }
 
-        val title = label("KirimKilat", 34f, true)
-        title.gravity = Gravity.CENTER
+    private fun setScreen(s: Screen, view: View) {
+        screen = s; stopPulses()
+        screenBox.removeAllViews(); screenBox.addView(view)
+        view.alpha = 0f; view.animate().alpha(1f).setDuration(220).start()
+    }
+
+    private fun stopPulses() { pulseAnimators.forEach { it.cancel() }; pulseAnimators.clear() }
+
+    /** Avatar lingkaran besar berdenyut (radar). */
+    private fun avatarCircle(text: String, color: String, sizeDp: Int, pulse: Boolean = true): FrameLayout {
+        val wrap = FrameLayout(this)
+        val lp = LinearLayout.LayoutParams(dp(sizeDp + 44), dp(sizeDp + 44))
+        lp.gravity = Gravity.CENTER_HORIZONTAL; wrap.layoutParams = lp
+        if (pulse) {
+            val ring = View(this)
+            val rbg = GradientDrawable(); rbg.shape = GradientDrawable.OVAL
+            rbg.setColor(Color.TRANSPARENT)
+            rbg.setStroke(dp(3), Color.parseColor(color))
+            ring.background = rbg; ring.alpha = 0.55f
+            wrap.addView(ring, FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp), Gravity.CENTER))
+            pulseAnimators += ObjectAnimator.ofFloat(ring, "scaleX", 1f, 1.45f).apply {
+                duration = 1100; repeatCount = ValueAnimator.INFINITE; start() }
+            pulseAnimators += ObjectAnimator.ofFloat(ring, "scaleY", 1f, 1.45f).apply {
+                duration = 1100; repeatCount = ValueAnimator.INFINITE; start() }
+            pulseAnimators += ObjectAnimator.ofFloat(ring, "alpha", 0.55f, 0f).apply {
+                duration = 1100; repeatCount = ValueAnimator.INFINITE; start() }
+        }
+        val circle = TextView(this); circle.text = text; circle.gravity = Gravity.CENTER
+        circle.textSize = (sizeDp / 3.2f); circle.setTextColor(Color.WHITE)
+        circle.typeface = Typeface.DEFAULT_BOLD
+        val cbg = GradientDrawable(); cbg.shape = GradientDrawable.OVAL
+        cbg.setColor(Color.parseColor(color)); circle.background = cbg
+        wrap.addView(circle, FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp), Gravity.CENTER))
+        return wrap
+    }
+
+    private fun initialOf(name: String): String =
+        name.trim().firstOrNull()?.uppercase() ?: "📱"
+
+    // ---------- LAYAR UTAMA: cuma KIRIM / TERIMA ----------
+    private fun showHome() {
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.background = pastel(); root.setPadding(dp(28), dp(36), dp(28), dp(24))
+        root.gravity = Gravity.CENTER_HORIZONTAL
+
+        val title = label("⚡ KirimKilat", 36f, true); title.gravity = Gravity.CENTER
         root.addView(title)
-        val sub = label("Kirim file antar HP tanpa internet, cepat dan rapi", 15f)
-        sub.gravity = Gravity.CENTER
-        root.addView(sub)
+        val me = label("HP ini: ${deviceName()}  ✏️", 14f, false, "#5D6D7E")
+        me.gravity = Gravity.CENTER; me.setPadding(0, dp(6), 0, dp(28))
+        pressAnim(me); me.setOnClickListener { renameDevice() }
+        root.addView(me)
 
-        root.addView(label("Nama HP ini (terlihat di HP keluarga):", 14f))
-        nameEdit = EditText(this)
-        nameEdit.setText(History.deviceName(this))
-        nameEdit.textSize = 17f
-        root.addView(nameEdit)
+        root.addView(bigButton("📤  KIRIM", "#2E86C1", 110) { openPicker() })
+        root.addView(bigButton("📥  TERIMA", "#27AE60", 110) { openReceive() })
 
-        root.addView(bigButton("📤  KIRIM FILE", Color.parseColor("#2E86C1")) { startSendFlow() })
-        root.addView(bigButton("📥  TERIMA FILE", Color.parseColor("#27AE60")) { startReceive() })
-        root.addView(bigButton("💻  KE LAPTOP / DARI BROWSER", Color.parseColor("#8E44AD")) { startLaptop() })
+        val hint = label("Tanpa internet • tanpa iklan", 13f, false, "#808B96")
+        hint.gravity = Gravity.CENTER; hint.setPadding(0, dp(18), 0, 0)
+        root.addView(hint)
+        setScreen(Screen.HOME, root)
+    }
 
-        // Banner status pencarian: selalu terlihat di dekat tombol besar.
-        searchBanner = label("🔎 Menyiapkan pencarian HP tujuan…", 15f, true)
-        searchBanner.setPadding(dp(12), dp(12), dp(12), dp(12))
-        val bannerBg = GradientDrawable()
-        bannerBg.cornerRadius = dp(14).toFloat()
-        bannerBg.setColor(Color.parseColor("#FEF9E7"))
-        bannerBg.setStroke(dp(2), Color.parseColor("#F1C40F"))
-        searchBanner.background = bannerBg
-        root.addView(searchBanner)
+    private fun renameDevice() {
+        val input = EditText(this); input.setText(deviceName()); input.setSelection(input.text.length)
+        AlertDialog.Builder(this).setTitle("Nama HP ini")
+            .setMessage("Nama ini yang terlihat di HP keluarga.")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                val n = input.text.toString().trim()
+                if (n.isNotBlank()) { History.setDeviceName(this, n); showHome() }
+            }
+            .setNegativeButton("Batal", null).show()
+    }
 
-        root.addView(label("Pilih file per kategori:", 15f, true))
-        val row1 = LinearLayout(this); row1.orientation = LinearLayout.HORIZONTAL
-        row1.addView(smallButton("🖼 Foto") { pickFiles(arrayOf("image/*")) })
-        row1.addView(smallButton("🎬 Video") { pickFiles(arrayOf("video/*")) })
-        row1.addView(smallButton("🎵 Musik") { pickFiles(arrayOf("audio/*")) })
-        root.addView(row1)
-        val row2 = LinearLayout(this); row2.orientation = LinearLayout.HORIZONTAL
-        row2.addView(smallButton("📄 Dokumen") {
-            pickFiles(arrayOf("application/pdf", "text/*", "application/msword",
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
-        })
-        row2.addView(smallButton("📱 Aplikasi") { pickFiles(arrayOf("application/vnd.android.package-archive")) })
-        row2.addView(smallButton("🗂 Semua File") { pickFiles(arrayOf("*/*")) })
-        root.addView(row2)
-        val row3 = LinearLayout(this); row3.orientation = LinearLayout.HORIZONTAL
-        row3.addView(smallButton("📁 Kirim Folder Utuh") { pickFolder() })
-        row3.addView(smallButton("🧹 Kosongkan Pilihan") {
-            selected.clear(); refreshFileBox(); log("Pilihan file dikosongkan.")
-        })
-        root.addView(row3)
+    // ---------- PILIH FILE: satu layar, tekan lama = centang ----------
+    private fun storageRoot(): File = Environment.getExternalStorageDirectory()
 
-        fileBox = label("Belum ada file dipilih.", 15f)
-        root.addView(fileBox)
+    private fun isInsideStorage(f: File): Boolean =
+        f.absolutePath.startsWith(storageRoot().absolutePath) && f.absolutePath != storageRoot().absolutePath
 
-        root.addView(label("HP tujuan yang ditemukan (tap untuk kirim):", 15f, true))
-        peerBox = LinearLayout(this)
-        peerBox.orientation = LinearLayout.VERTICAL
-        root.addView(peerBox)
+    private fun openPicker() {
+        requestPermissions()
+        currentDir = null
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.background = pastel(); root.setPadding(dp(16), dp(18), dp(16), dp(12))
 
-        val row4 = LinearLayout(this); row4.orientation = LinearLayout.HORIZONTAL
-        row4.addView(smallButton("🔎 Cari HP Lagi") { startDiscovery() })
-        row4.addView(smallButton("📶 Hotspot + QR") { startHotspotQr() })
-        row4.addView(smallButton("⌨ Masukkan Kode") { manualConnect() })
-        root.addView(row4)
+        val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL
+        head.gravity = Gravity.CENTER_VERTICAL
+        val back = label("‹", 34f, true, "#2E86C1"); back.setPadding(dp(8), 0, dp(14), 0)
+        pressAnim(back); back.setOnClickListener { onBackPressed() }
+        head.addView(back)
+        pickTitle = label("Pilih yang mau dikirim", 21f, true)
+        head.addView(pickTitle)
+        root.addView(head)
+        val tip = label("Tap folder untuk masuk • tekan lama untuk centang • tap file untuk centang", 13f, false, "#5D6D7E")
+        tip.setPadding(dp(4), dp(2), 0, dp(8)); root.addView(tip)
 
-        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-        progress.max = 100
-        progress.progress = 0
-        root.addView(progress)
+        pickList = LinearLayout(this); pickList.orientation = LinearLayout.VERTICAL
+        val scroll = ScrollView(this); scroll.addView(pickList)
+        root.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        status = label("", 15f)
-        root.addView(status)
+        pickCount = bigButton("Kirim Sekarang", "#2E86C1", 68) { goRadar() }
+        root.addView(pickCount)
+        root.addView(smallLink("Tidak ketemu filenya? Buka file manager HP") { pickViaSaf() })
+        setScreen(Screen.PICK, root)
+        renderPick()
+    }
 
-        val row5 = LinearLayout(this); row5.orientation = LinearLayout.HORIZONTAL
-        row5.addView(smallButton("🕘 Riwayat") { showHistory() })
-        row5.addView(smallButton("❓ Cara Pakai") { showHelp() })
-        root.addView(row5)
+    private fun mainFolders(): List<File> {
+        val names = listOf("Download", "DCIM", "Pictures", "Movies", "Music", "Documents",
+            "WhatsApp/Media", "Android/media/com.whatsapp/WhatsApp/Media")
+        val out = mutableListOf<File>()
+        for (n in names) { val f = File(storageRoot(), n); if (f.isDirectory) out.add(f) }
+        if (out.isEmpty()) storageRoot().listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }
+            ?.sortedBy { it.name.lowercase() }?.let { out.addAll(it) }
+        return out
+    }
 
-        val scroll = ScrollView(this)
-        scrollView = scroll
-        scroll.addView(root)
+    private fun renderPick() {
+        pickTitle.text = currentDir?.name ?: "Pilih yang mau dikirim"
+        pickList.removeAllViews()
+        val entries: List<File> = if (currentDir == null) mainFolders()
+            else (currentDir!!.listFiles()?.filter { !it.name.startsWith(".") }
+                ?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList())
+        if (entries.isEmpty()) {
+            val e = label("Folder ini kosong / tidak bisa dibaca.\nPakai \"Buka file manager HP\" di bawah ya.", 15f, false, "#5D6D7E")
+            e.gravity = Gravity.CENTER; e.setPadding(dp(16), dp(32), dp(16), dp(32))
+            pickList.addView(e)
+        }
+        for (f in entries) pickList.addView(fileRow(f))
+        refreshPickCount()
+    }
 
-        // Overlay status besar: jelas sedang MENGIRIM atau MENERIMA.
-        overlay = LinearLayout(this)
-        overlay.orientation = LinearLayout.VERTICAL
-        overlay.gravity = Gravity.CENTER
-        overlay.setPadding(dp(28), dp(28), dp(28), dp(28))
+    private fun fileRow(f: File): LinearLayout {
+        val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(dp(12), dp(13), dp(12), dp(13))
+        val checked = f.absolutePath in selectedPaths
+        val bg = GradientDrawable(); bg.cornerRadius = dp(16).toFloat()
+        bg.setColor(Color.parseColor(if (checked) "#D5F5E3" else "#FFFFFF"))
+        if (checked) bg.setStroke(dp(2), Color.parseColor("#27AE60"))
+        row.background = RippleDrawable(ColorStateList.valueOf(Color.argb(50, 46, 134, 193)), bg, null)
+        val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT)
+        lp.setMargins(0, dp(4), 0, dp(4)); row.layoutParams = lp
+        pressAnim(row)
+
+        val icon = label(when {
+            f.isDirectory -> "📁"
+            f.extension.lowercase() in listOf("jpg","jpeg","png","gif","webp") -> "🖼"
+            f.extension.lowercase() in listOf("mp4","mkv","mov","3gp") -> "🎬"
+            f.extension.lowercase() in listOf("mp3","wav","ogg","m4a") -> "🎵"
+            f.extension.lowercase() == "apk" -> "📱"
+            f.extension.lowercase() in listOf("pdf","doc","docx","xls","xlsx","ppt","pptx","txt") -> "📄"
+            else -> "📦"
+        }, 26f)
+        row.addView(icon)
+        val texts = LinearLayout(this); texts.orientation = LinearLayout.VERTICAL
+        texts.setPadding(dp(12), 0, dp(8), 0)
+        texts.addView(label(f.name, 17f, true))
+        texts.addView(label(if (f.isDirectory) "Folder" else fmtSize(f.length()), 13f, false, "#808B96"))
+        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(label(if (checked) "✅" else if (f.isDirectory) "›" else "○", 22f, true,
+            if (checked) "#27AE60" else "#B0BEC5"))
+
+        row.setOnClickListener {
+            if (f.isDirectory && f.absolutePath !in selectedPaths) { currentDir = f; renderPick() }
+            else toggleSelect(f)
+        }
+        row.setOnLongClickListener { toggleSelect(f); true }
+        return row
+    }
+
+    private fun toggleSelect(f: File) {
+        if (f.absolutePath in selectedPaths) selectedPaths.remove(f.absolutePath)
+        else selectedPaths.add(f.absolutePath)
+        renderPick()
+    }
+
+    private fun selectedCount(): Int = selectedPaths.size + selectedSaf.size
+
+    private fun refreshPickCount() {
+        if (!::pickCount.isInitialized) return
+        val n = selectedCount()
+        pickCount.text = if (n == 0) "Centang dulu yang mau dikirim" else "Kirim Sekarang  ($n dipilih)  ›"
+        pickCount.alpha = if (n == 0) 0.55f else 1f
+    }
+
+    private fun pickViaSaf() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        startActivityForResult(intent, REQ_SAF)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_SAF || resultCode != RESULT_OK || data == null) return
+        Thread {
+            val uris = mutableListOf<Uri>()
+            data.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
+            data.data?.let { if (uris.isEmpty()) uris.add(it) }
+            for (uri in uris) {
+                try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
+                queryItem(uri)?.let { selectedSaf.add(it) }
+            }
+            runOnUiThread { refreshPickCount(); toast("${selectedSaf.size} file dari file manager siap dikirim") }
+        }.start()
+    }
+
+    private fun queryItem(uri: Uri): SendItem? {
+        var name = "file"; var size = 0L
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val si = c.getColumnIndex(OpenableColumns.SIZE)
+                if (ni >= 0) name = c.getString(ni) ?: name
+                if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+            }
+        }
+        if (size <= 0) try {
+            contentResolver.openAssetFileDescriptor(uri, "r")?.use { size = it.length }
+        } catch (e: Exception) { }
+        return SendItem(uri, name, size.coerceAtLeast(0), name)
+    }
+
+    /** Semua yang tercentang -> daftar file siap kirim (folder diurai isinya). */
+    private fun collectItems(): List<SendItem> {
+        val out = mutableListOf<SendItem>()
+        out.addAll(selectedSaf)
+        for (path in selectedPaths) {
+            val f = File(path)
+            if (f.isFile) out.add(SendItem(Uri.fromFile(f), f.name, f.length(), f.name))
+            else if (f.isDirectory) collectFolder(f, f.name, out)
+        }
+        return out
+    }
+
+    private fun collectFolder(dir: File, prefix: String, out: MutableList<SendItem>) {
+        dir.listFiles()?.forEach { child ->
+            if (child.name.startsWith(".")) return@forEach
+            if (child.isDirectory) collectFolder(child, "$prefix/${child.name}", out)
+            else if (child.isFile) out.add(SendItem(Uri.fromFile(child), child.name, child.length(), "$prefix/${child.name}"))
+        }
+    }
+
+    // ---------- RADAR KIRIM ----------
+    private fun goRadar() {
+        if (selectedCount() == 0) { toast("Centang dulu file atau foldernya ya"); return }
+        requestPermissions()
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.background = pastel(); root.setPadding(dp(24), dp(20), dp(24), dp(16))
+        root.gravity = Gravity.CENTER_HORIZONTAL
+
+        val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL
+        head.gravity = Gravity.CENTER_VERTICAL
+        val back = label("‹", 34f, true, "#2E86C1"); back.setPadding(dp(8), 0, dp(14), 0)
+        pressAnim(back); back.setOnClickListener { openPicker() }
+        head.addView(back); head.addView(label("Kirim ke siapa?", 23f, true))
+        root.addView(head)
+
+        val meRow = LinearLayout(this); meRow.orientation = LinearLayout.HORIZONTAL
+        meRow.gravity = Gravity.CENTER; meRow.setPadding(0, dp(14), 0, 0)
+        meRow.addView(avatarCircle(initialOf(deviceName()), "#2E86C1", 64, pulse = false))
+        val meText = label("Kamu\n${deviceName()}", 16f, true); meText.setPadding(dp(14), 0, 0, 0)
+        meRow.addView(meText)
+        root.addView(meRow)
+
+        radarStatus = label("Mencari HP penerima…\nDi HP sana tap TERIMA ya", 16f, false, "#5D6D7E")
+        radarStatus.gravity = Gravity.CENTER; radarStatus.setPadding(0, dp(16), 0, dp(6))
+        root.addView(radarStatus)
+
+        radarPeers = LinearLayout(this); radarPeers.orientation = LinearLayout.VERTICAL
+        radarPeers.gravity = Gravity.CENTER_HORIZONTAL
+        val scroll = ScrollView(this); scroll.addView(radarPeers)
+        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        root.addView(smallLink("Tidak ketemu? Cara lain") { showOtherWays(forReceive = false) })
+        setScreen(Screen.RADAR, root)
+        renderPeers()
+        startDiscovery()
+    }
+
+    private fun renderPeers() {
+        if (screen != Screen.RADAR || !::radarPeers.isInitialized) return
+        radarPeers.removeAllViews()
+        if (peers.isEmpty()) {
+            radarPeers.addView(avatarCircle("🔎", "#AED6F1", 92))
+            radarStatus.text = "Mencari HP penerima…\nDi HP sana tap TERIMA ya"
+            return
+        }
+        radarStatus.text = "Tap HP-nya, langsung terkirim 👇"
+        for (peer in peers) {
+            val col = LinearLayout(this); col.orientation = LinearLayout.VERTICAL
+            col.gravity = Gravity.CENTER_HORIZONTAL; col.setPadding(0, dp(12), 0, dp(12))
+            col.addView(avatarCircle(initialOf(peer.name), "#27AE60", 96))
+            val n = label(peer.name, 20f, true); n.gravity = Gravity.CENTER
+            col.addView(n)
+            val tap = label("tap untuk kirim", 13f, false, "#808B96"); tap.gravity = Gravity.CENTER
+            col.addView(tap)
+            pressAnim(col); col.setOnClickListener { onPeerTapped(peer) }
+            radarPeers.addView(col)
+        }
+    }
+
+    private fun onPeerTapped(peer: Peer) {
+        Thread {
+            val items = collectItems()
+            runOnUiThread {
+                if (items.isEmpty()) { toast("File-nya tidak terbaca, coba pilih lagi"); return@runOnUiThread }
+                if (peer.host.isNotBlank()) sendTo(peer.host, peer.port, peer.name, items)
+                else {
+                    toast("Menyambungkan ke ${peer.name}…")
+                    ensureDiscovery().connectWifiDirect(peer.name) { host ->
+                        if (host.isNotBlank()) sendTo(host, Protocol.TCP_PORT, peer.name, items)
+                        else runOnUiThread {
+                            AlertDialog.Builder(this).setTitle("Belum tersambung")
+                                .setMessage("Coba lagi ya, atau di HP penerima buka \"Tidak ketemu? Cara lain\".")
+                                .setPositiveButton("Oke", null).show()
+                        }
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun sendTo(host: String, port: Int, peerName: String, items: List<SendItem>) {
+        try { ensureDiscovery().rememberPeer(peerName, host) } catch (e: Exception) { }
+        TransferService.start(this)
+        Thread {
+            showOverlay(true, peerName)
+            Sender(this).send(host, port, deviceName(), items, transferListener("Mengirim ke", peerName, true))
+        }.start()
+    }
+
+    // ---------- TERIMA: avatar sendiri besar, tunggu enak ----------
+    private fun openReceive() {
+        requestPermissions()
+        val root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
+        root.background = pastel(); root.setPadding(dp(24), dp(20), dp(24), dp(16))
+        root.gravity = Gravity.CENTER_HORIZONTAL
+
+        val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL
+        head.gravity = Gravity.CENTER_VERTICAL
+        val back = label("‹", 34f, true, "#27AE60"); back.setPadding(dp(8), 0, dp(14), 0)
+        pressAnim(back); back.setOnClickListener { showHome() }
+        head.addView(back); head.addView(label("Terima File", 23f, true))
+        root.addView(head)
+
+        val spacer = View(this)
+        root.addView(spacer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(avatarCircle(initialOf(deviceName()), "#27AE60", 128))
+        val name = label(deviceName(), 26f, true); name.gravity = Gravity.CENTER
+        name.setPadding(0, dp(6), 0, dp(4)); root.addView(name)
+        val wait = label("Menunggu kiriman…", 19f, false, "#1E8449"); wait.gravity = Gravity.CENTER
+        root.addView(wait)
+        val sub = label("Di HP pengirim, nama HP ini akan muncul.\nTinggal tap, lalu setujui di sini.", 14f, false, "#5D6D7E")
+        sub.gravity = Gravity.CENTER; sub.setPadding(0, dp(8), 0, 0); root.addView(sub)
+        val spacer2 = View(this)
+        root.addView(spacer2, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        root.addView(smallLink("Tidak ketemu? Cara lain") { showOtherWays(forReceive = true) })
+        setScreen(Screen.RECEIVE, root)
+        startDiscovery()
+        startReceiving()
+    }
+
+    private fun startReceiving() {
+        if (receiving) return
+        receiving = true
+        TransferService.start(this)
+        Thread {
+            val r = Receiver(this); receiver = r
+            r.serveOnce(deviceName(), { senderName, files -> askAccept(senderName, files) },
+                transferListener("Menerima dari", "pengirim", false))
+            receiving = false
+        }.start()
+    }
+
+    private fun askAccept(senderName: String, files: List<IncomingFile>): Boolean {
+        lastSender = senderName; lastFiles = files
+        files.firstOrNull()?.let { History.setLastReceived(this, senderName, it.relativePath.ifBlank { it.name }) }
+        val latch = CountDownLatch(1); var answer = false
+        val total = files.sumOf { it.size }
+        val list = files.take(6).joinToString("\n") { "• ${it.name} (${fmtSize(it.size)})" }
+        runOnUiThread {
+            val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+            box.gravity = Gravity.CENTER_HORIZONTAL; box.setPadding(dp(24), dp(10), dp(24), dp(6))
+            box.addView(avatarCircle(initialOf(senderName), "#2E86C1", 84, pulse = false))
+            val t = label("$senderName mau kirim", 21f, true); t.gravity = Gravity.CENTER
+            box.addView(t)
+            val d = label("${files.size} file • ${fmtSize(total)}\n$list", 15f, false, "#5D6D7E")
+            d.gravity = Gravity.CENTER; d.setPadding(0, dp(8), 0, dp(8)); box.addView(d)
+            val dlg = AlertDialog.Builder(this).setView(box).setCancelable(false).create()
+            box.addView(bigButton("✅  TERIMA", "#27AE60", 68) {
+                answer = true; dlg.dismiss(); showOverlay(false, senderName); latch.countDown() })
+            box.addView(bigButton("Tolak", "#B03A2E", 56) {
+                answer = false; dlg.dismiss(); latch.countDown() })
+            dlg.show()
+        }
+        latch.await(120, TimeUnit.SECONDS)
+        return answer
+    }
+
+    // ---------- menu kecil tersembunyi: Cara lain ----------
+    private fun showOtherWays(forReceive: Boolean) {
+        val items = arrayOf(
+            "📶 Buat hotspot sendiri (tanpa WiFi rumah)",
+            "⌨️ Sambung pakai kode angka",
+            "💻 Kirim / terima lewat laptop (browser)",
+            "🕘 Riwayat & file terakhir")
+        AlertDialog.Builder(this).setTitle("Cara lain")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> startHotspotQr()
+                    1 -> manualConnect()
+                    2 -> startLaptop()
+                    3 -> showHistory()
+                }
+            }
+            .setNegativeButton("Tutup", null).show()
+    }
+
+    private fun startHotspotQr() {
+        toast("Menyalakan hotspot…")
+        ensureDiscovery().startHotspot { ssid, password, ip ->
+            runOnUiThread {
+                val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+                box.gravity = Gravity.CENTER_HORIZONTAL; box.setPadding(dp(20), dp(8), dp(20), dp(8))
+                val img = ImageView(this)
+                try { img.setImageBitmap(QrUtil.bitmap("KIRIMKILAT|ssid=$ssid|pass=$password|ip=$ip|port=${Protocol.TCP_PORT}")) } catch (e: Exception) { }
+                box.addView(img)
+                val t = label("Di HP satunya: gabung WiFi \"$ssid\"\nkata sandi \"$password\"\nlalu buka KirimKilat, tap KIRIM,\nnama HP ini akan muncul sendiri.", 16f)
+                t.gravity = Gravity.CENTER; box.addView(t)
+                AlertDialog.Builder(this).setTitle("Hotspot Siap").setView(box)
+                    .setPositiveButton("Oke, Tunggu Kiriman") { _, _ -> openReceive() }
+                    .setNegativeButton("Tutup", null).show()
+            }
+        }
+    }
+
+    private fun manualConnect() {
+        val input = EditText(this); input.hint = "Kode angka dari HP penerima"
+        AlertDialog.Builder(this).setTitle("Sambung Pakai Kode")
+            .setMessage("Kode angkanya ada di HP penerima, menu \"Tidak ketemu? Cara lain\".")
+            .setView(input)
+            .setPositiveButton("Sambung") { _, _ ->
+                val host = input.text.toString().trim()
+                if (host.isBlank()) return@setPositiveButton
+                Thread {
+                    val items = collectItems()
+                    runOnUiThread {
+                        if (items.isEmpty()) toast("Pilih file dulu lewat tombol KIRIM ya")
+                        else sendTo(host, Protocol.TCP_PORT, host, items)
+                    }
+                }.start()
+            }
+            .setNegativeButton("Batal", null).show()
+    }
+
+    private fun startLaptop() {
+        if (httpShare != null) { httpShare?.stop(); httpShare = null; toast("Mode laptop dimatikan"); return }
+        Thread {
+            val items = collectItems()
+            runOnUiThread {
+                val hs = HttpShare(this)
+                hs.onLog = { }
+                hs.onReceived = { name ->
+                    History.add(this, "✅ Menerima dari browser — $name"); toast("Diterima: $name") }
+                httpShare = hs
+                val url = hs.start(shareItems = items)
+                if (url == null) {
+                    httpShare = null
+                    toast("Pastikan HP terhubung WiFi yang sama dengan laptop ya")
+                    return@runOnUiThread
+                }
+                TransferService.start(this)
+                val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+                box.gravity = Gravity.CENTER_HORIZONTAL; box.setPadding(dp(20), dp(8), dp(20), dp(8))
+                val img = ImageView(this)
+                try { img.setImageBitmap(QrUtil.bitmap(url)) } catch (e: Exception) { }
+                box.addView(img)
+                val t = label("Di laptop (satu WiFi) buka browser ke:\n$url", 16f, true)
+                t.gravity = Gravity.CENTER; box.addView(t)
+                AlertDialog.Builder(this).setTitle("Lewat Laptop").setView(box)
+                    .setPositiveButton("Oke", null).show()
+            }
+        }.start()
+    }
+
+    private fun showHistory() {
+        val b = AlertDialog.Builder(this).setTitle("Riwayat")
+            .setMessage(History.all(this)).setPositiveButton("Tutup", null)
+        if (History.lastFileRel(this).isNotBlank()) {
+            b.setNeutralButton("📂 Buka File Terakhir") { _, _ -> openReceivedFile() }
+            b.setNegativeButton("🗂 Lihat Folder") { _, _ -> openReceivedFolder() }
+        }
+        b.show()
+    }
+
+    // ---------- sambungan di belakang layar ----------
+    private fun ensureDiscovery(): Discovery {
+        if (discovery == null) {
+            discovery = Discovery(this).apply {
+                onLog = { }
+                onPeers = { list -> runOnUiThread { peers = list; renderPeers() } }
+            }
+        }
+        return discovery!!
+    }
+
+    private fun startDiscovery() {
+        val d = ensureDiscovery()
+        d.startUdp(deviceName())
+        d.startWifiDirect(deviceName())
+    }
+
+    private fun requestPermissions() {
+        val want = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33) {
+            want.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            want.add(Manifest.permission.POST_NOTIFICATIONS)
+            want.add(Manifest.permission.READ_MEDIA_IMAGES)
+            want.add(Manifest.permission.READ_MEDIA_VIDEO)
+            want.add(Manifest.permission.READ_MEDIA_AUDIO)
+        } else {
+            want.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            want.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        if (Build.VERSION.SDK_INT <= 28) want.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        val missing = want.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), REQ_PERM)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (screen == Screen.PICK) renderPick()
+        if (screen == Screen.RADAR || screen == Screen.RECEIVE) startDiscovery()
+    }
+
+    // ---------- overlay MENGIRIM / MENERIMA ----------
+    private fun buildOverlay() {
+        overlay = LinearLayout(this); overlay.orientation = LinearLayout.VERTICAL
+        overlay.gravity = Gravity.CENTER; overlay.setPadding(dp(28), dp(28), dp(28), dp(28))
         overlay.visibility = View.GONE
-        ovTitle = label("", 30f, true); ovTitle.gravity = Gravity.CENTER
-        ovTitle.setTextColor(Color.WHITE)
+        ovTitle = label("", 30f, true, "#FFFFFF"); ovTitle.gravity = Gravity.CENTER
         overlay.addView(ovTitle)
-        ovAnim = label("📱  ➜  📄  ➜  📱", 34f, true); ovAnim.gravity = Gravity.CENTER
+        ovAnim = label("📱  ➜  📄  ➜  📱", 34f, true, "#FFFFFF"); ovAnim.gravity = Gravity.CENTER
         overlay.addView(ovAnim)
-        ovPercent = label("0%", 56f, true); ovPercent.gravity = Gravity.CENTER
-        ovPercent.setTextColor(Color.WHITE)
+        ovPercent = label("0%", 56f, true, "#FFFFFF"); ovPercent.gravity = Gravity.CENTER
         overlay.addView(ovPercent)
-        ovBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-        ovBar.max = 100
+        ovBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); ovBar.max = 100
         overlay.addView(ovBar)
-        ovDetail = label("", 17f); ovDetail.gravity = Gravity.CENTER
-        ovDetail.setTextColor(Color.WHITE)
+        ovDetail = label("", 17f, false, "#FFFFFF"); ovDetail.gravity = Gravity.CENTER
         overlay.addView(ovDetail)
-        ovButtons = LinearLayout(this)
-        ovButtons.orientation = LinearLayout.VERTICAL
+        ovButtons = LinearLayout(this); ovButtons.orientation = LinearLayout.VERTICAL
         overlay.addView(ovButtons)
-
-        val frame = FrameLayout(this)
-        frame.addView(scroll)
-        frame.addView(overlay, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        setContentView(frame)
     }
 
     private fun showOverlay(isSend: Boolean, otherName: String) {
         runOnUiThread {
-            val bg = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            overlay.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 if (isSend) intArrayOf(Color.parseColor("#1A5276"), Color.parseColor("#2E86C1"))
                 else intArrayOf(Color.parseColor("#145A32"), Color.parseColor("#27AE60")))
-            overlay.background = bg
             ovTitle.text = if (isSend) "📤 MENGIRIM\nke $otherName" else "📥 MENERIMA\ndari $otherName"
-            ovAnim.text = if (isSend) "📱  ➜  📄  ➜  📱" else "📱  ➜  📄  ➜  📱"
-            ovPercent.text = "0%"
-            ovBar.progress = 0
-            ovDetail.text = "Menyiapkan…"
+            ovAnim.text = "📱  ➜  📄  ➜  📱"
+            ovPercent.text = "0%"; ovBar.progress = 0; ovDetail.text = "Menyiapkan…"
             ovButtons.removeAllViews()
-            overlay.alpha = 0f
-            overlay.visibility = View.VISIBLE
+            overlay.alpha = 0f; overlay.visibility = View.VISIBLE
             overlay.animate().alpha(1f).setDuration(250).start()
             ovAnimator?.cancel()
             ovAnimator = ObjectAnimator.ofFloat(ovAnim, "translationX", -dp(18).toFloat(), dp(18).toFloat()).apply {
-                duration = 650
-                repeatCount = ValueAnimator.INFINITE
-                repeatMode = ValueAnimator.REVERSE
-                start()
-            }
+                duration = 650; repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE; start() }
         }
     }
 
@@ -324,37 +747,55 @@ class MainActivity : Activity() {
             ovAnimator?.cancel()
             overlay.animate().alpha(0f).setDuration(200)
                 .withEndAction { overlay.visibility = View.GONE }.start()
+            if (screen == Screen.RECEIVE) startReceiving()
         }
     }
 
     private fun overlayDone(isSend: Boolean, success: Boolean, message: String) {
         runOnUiThread {
-            ovAnimator?.cancel()
-            ovAnim.translationX = 0f
+            ovAnimator?.cancel(); ovAnim.translationX = 0f
             ovAnim.text = if (success) "✅" else "❌"
             ovAnim.animate().scaleX(1.6f).scaleY(1.6f).setDuration(220)
-                .withEndAction { ovAnim.animate().scaleX(1f).scaleY(1f).setDuration(220).start() }
-                .start()
-            ovTitle.text = when {
-                success && isSend -> "✅ Terkirim!"
-                success -> "✅ Diterima!"
-                else -> "Gagal"
-            }
+                .withEndAction { ovAnim.animate().scaleX(1f).scaleY(1f).setDuration(220).start() }.start()
+            ovTitle.text = when { success && isSend -> "✅ Terkirim!"; success -> "✅ Diterima!"; else -> "Gagal" }
             if (success) { ovPercent.text = "100%"; ovBar.progress = 100 }
             ovDetail.text = message
             ovButtons.removeAllViews()
             if (success && !isSend && lastFiles.isNotEmpty()) {
-                ovButtons.addView(bigButton("📂 BUKA FILE", Color.parseColor("#F39C12")) { openReceivedFile() })
-                ovButtons.addView(bigButton("🗂 LIHAT FOLDER", Color.parseColor("#8E44AD")) { openReceivedFolder() })
+                ovButtons.addView(bigButton("📂 BUKA FILE", "#F39C12", 68) { openReceivedFile() })
+                ovButtons.addView(bigButton("🗂 LIHAT FOLDER", "#8E44AD", 68) { openReceivedFolder() })
             }
-            ovButtons.addView(bigButton("TUTUP", Color.parseColor("#5D6D7E")) { hideOverlay() })
+            ovButtons.addView(bigButton("SELESAI", "#5D6D7E", 64) {
+                hideOverlay()
+                if (isSend && success) { selectedPaths.clear(); selectedSaf.clear(); showHome() }
+            })
         }
     }
 
-    private fun receivedFolderRel(): String {
-        val sender = lastSender.ifBlank { History.lastSender(this) }
-        return "Download/KirimKilat/$sender"
-    }
+    private fun transferListener(direction: String, otherName: String, isSend: Boolean): TransferListener =
+        object : TransferListener {
+            override fun onProgress(fileIndex: Int, totalFiles: Int, fileName: String,
+                                    bytesDone: Long, bytesTotal: Long, speedBps: Long, etaSec: Long) {
+                runOnUiThread {
+                    val pct = if (bytesTotal > 0) (bytesDone * 100 / bytesTotal).toInt() else 0
+                    if (overlay.visibility != View.VISIBLE) showOverlay(isSend, otherName)
+                    ovPercent.text = "$pct%"; ovBar.progress = pct
+                    ovDetail.text = "File ${fileIndex + 1} dari $totalFiles: $fileName\n" +
+                        "${fmtSize(bytesDone)} / ${fmtSize(bytesTotal)}  •  ${fmtSize(speedBps)}/detik  •  sisa ±${etaSec} detik"
+                }
+            }
+            override fun onDone(success: Boolean, message: String) {
+                TransferService.stop(this@MainActivity)
+                overlayDone(isSend, success, message)
+                History.add(this@MainActivity,
+                    (if (success) "✅ " else "❌ ") + "$direction $otherName — $message")
+            }
+            override fun onLog(msg: String) { }
+        }
+
+    // ---------- buka file / folder diterima ----------
+    private fun receivedFolderRel(): String =
+        "Download/KirimKilat/${lastSender.ifBlank { History.lastSender(this) }}"
 
     private fun openReceivedFile() {
         val file = lastFiles.firstOrNull()
@@ -365,8 +806,7 @@ class MainActivity : Activity() {
             .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "*/*"
         try {
             val uri: Uri = if (Build.VERSION.SDK_INT >= 29) {
-                val dir = receivedFolderRel() +
-                    if (rel.contains('/')) "/" + rel.substringBeforeLast('/') else ""
+                val dir = receivedFolderRel() + if (rel.contains('/')) "/" + rel.substringBeforeLast('/') else ""
                 var found: Uri? = null
                 contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                     arrayOf(MediaStore.MediaColumns._ID),
@@ -379,13 +819,12 @@ class MainActivity : Activity() {
             } else {
                 @Suppress("DEPRECATION")
                 val f = File(File(Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_DOWNLOADS), "KirimKilat/${lastSender.ifBlank { History.lastSender(this) }}"), rel)
+                    Environment.DIRECTORY_DOWNLOADS),
+                    "KirimKilat/${lastSender.ifBlank { History.lastSender(this) }}"), rel)
                 FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
             }
             startActivity(Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mime)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            })
+                setDataAndType(uri, mime); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) })
         } catch (e: Exception) {
             toast("Tidak ada aplikasi untuk membuka $name. Coba Lihat Folder.")
         }
@@ -394,448 +833,13 @@ class MainActivity : Activity() {
     private fun openReceivedFolder() {
         val rel = receivedFolderRel()
         try {
-            val docId = "primary:$rel"
             val uri = Uri.parse("content://com.android.externalstorage.documents/document/" +
-                Uri.encode(docId))
+                Uri.encode("primary:$rel"))
             startActivity(Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "vnd.android.document/directory")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            })
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) })
         } catch (e: Exception) {
             toast("Foldernya: $rel (buka lewat aplikasi File / Download)")
         }
-    }
-
-    private fun showHistory() {
-        val b = AlertDialog.Builder(this).setTitle("Riwayat Kirim / Terima")
-            .setMessage(History.all(this)).setPositiveButton("Tutup", null)
-        if (History.lastFileRel(this).isNotBlank()) {
-            b.setNeutralButton("📂 Buka File Terakhir") { _, _ -> openReceivedFile() }
-            b.setNegativeButton("🗂 Lihat Folder") { _, _ -> openReceivedFolder() }
-        }
-        b.show()
-    }
-
-    private fun showHelp() {
-        AlertDialog.Builder(this)
-            .setTitle("Cara Pakai KirimKilat")
-            .setMessage(
-                "KIRIM: pilih file, lalu tap nama HP tujuan yang muncul.\n\n" +
-                "TERIMA: tap TERIMA FILE, tunggu, setujui kiriman yang masuk.\n\n" +
-                "Paling gampang: dua HP di WiFi rumah yang sama.\n" +
-                "Tanpa WiFi rumah: penerima tap TERIMA, pengirim tap Cari HP Lagi (WiFi Direct), " +
-                "atau penerima tap Hotspot + QR lalu pengirim gabung ke hotspot itu dan masukkan kode IP-nya.\n\n" +
-                "LAPTOP: tap KE LAPTOP, buka alamat yang muncul di browser laptop (satu WiFi), " +
-                "unduh file dari HP atau unggah file ke HP.\n\n" +
-                "File diterima masuk ke folder Download/KirimKilat/nama pengirim.\n\n" +
-                "Izin lokasi diminta Android untuk menemukan HP terdekat (WiFi Direct). " +
-                "KirimKilat tidak melacak lokasimu."
-            )
-            .setPositiveButton("Mengerti", null).show()
-    }
-
-    // ---------- util ----------
-    private fun deviceName(): String {
-        val n = nameEdit.text.toString().trim().ifBlank { History.deviceName(this) }
-        History.setDeviceName(this, n)
-        return n
-    }
-
-    private fun log(msg: String) {
-        runOnUiThread { status.text = msg }
-    }
-
-    private fun toast(msg: String) {
-        runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-    }
-
-    private fun fmtSize(bytes: Long): String = when {
-        bytes >= 1_000_000_000 -> String.format("%.2f GB", bytes / 1e9)
-        bytes >= 1_000_000 -> String.format("%.1f MB", bytes / 1e6)
-        bytes >= 1_000 -> String.format("%.0f KB", bytes / 1e3)
-        else -> "$bytes B"
-    }
-
-    private fun refreshFileBox() {
-        runOnUiThread {
-            if (selected.isEmpty()) {
-                fileBox.text = "Belum ada file dipilih."
-            } else {
-                val total = selected.sumOf { it.size }
-                val names = selected.take(6).joinToString("\n") { "• ${it.relativePath} (${fmtSize(it.size)})" }
-                val more = if (selected.size > 6) "\n… dan ${selected.size - 6} file lain" else ""
-                fileBox.text = "${selected.size} file dipilih, total ${fmtSize(total)}\n$names$more"
-            }
-        }
-    }
-
-    private fun requestNeededPermissions() {
-        val want = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= 33) {
-            want.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            want.add(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            want.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-        if (Build.VERSION.SDK_INT <= 28) want.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        val missing = want.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), REQ_PERM)
-    }
-
-    // ---------- pilih file ----------
-    private fun pickFiles(mimes: Array<String>) {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = if (mimes.size == 1) mimes[0] else "*/*"
-            if (mimes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, mimes)
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-        }
-        startActivityForResult(intent, REQ_FILES)
-    }
-
-    private fun pickFolder() {
-        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_FOLDER)
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (resultCode != RESULT_OK || data == null) return
-        Thread {
-            when (requestCode) {
-                REQ_FILES -> {
-                    val uris = mutableListOf<Uri>()
-                    data.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
-                    data.data?.let { if (uris.isEmpty()) uris.add(it) }
-                    for (uri in uris) {
-                        try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { }
-                        queryItem(uri)?.let { selected.add(it) }
-                    }
-                }
-                REQ_FOLDER -> {
-                    val treeUri = data.data ?: return@Thread
-                    try {
-                        contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    } catch (e: Exception) { }
-                    val rootDoc = DocumentFile.fromTreeUri(this, treeUri)
-                    if (rootDoc != null) walkFolder(rootDoc, rootDoc.name ?: "Folder")
-                }
-            }
-            refreshFileBox()
-            log("${selected.size} file siap dikirim. Sekarang tap KIRIM FILE atau nama HP tujuan.")
-        }.start()
-    }
-
-    private fun queryItem(uri: Uri): SendItem? {
-        var name = "file"
-        var size = 0L
-        contentResolver.query(uri, null, null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val si = c.getColumnIndex(OpenableColumns.SIZE)
-                if (ni >= 0) name = c.getString(ni) ?: name
-                if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
-            }
-        }
-        if (size <= 0) {
-            try {
-                contentResolver.openAssetFileDescriptor(uri, "r")?.use { size = it.length }
-            } catch (e: Exception) { }
-        }
-        return SendItem(uri, name, size.coerceAtLeast(0), name)
-    }
-
-    private fun walkFolder(doc: DocumentFile, prefix: String) {
-        for (child in doc.listFiles()) {
-            val childName = child.name ?: continue
-            if (child.isDirectory) {
-                walkFolder(child, "$prefix/$childName")
-            } else if (child.isFile) {
-                selected.add(SendItem(child.uri, childName, child.length(), "$prefix/$childName"))
-            }
-        }
-    }
-
-    // ---------- kirim ----------
-    private fun startSendFlow() {
-        if (selected.isEmpty()) {
-            toast("Pilih file dulu ya bro")
-            searchBanner.text = "⚠️ Belum ada file dipilih. Pilih file pakai tombol kategori di bawah, baru tap KIRIM FILE."
-            log("Pilih file dulu, pakai tombol kategori di bawah, baru tap KIRIM.")
-            return
-        }
-        // Reaksi jelas seketika: banner, toast, pencarian agresif ulang,
-        // gulir ke daftar HP, dan panduan bila belum ada HP tujuan.
-        requestNeededPermissions()
-        toast("Mencari HP tujuan…")
-        startDiscovery(restart = true)
-        scrollView.post { scrollView.smoothScrollTo(0, peerBox.top) }
-        if (peerCount == 0) showNoPeerGuide()
-        else log("$peerCount HP tujuan ditemukan. Tap nama HP-nya di daftar untuk mengirim ${selected.size} file.")
-    }
-
-    private fun showNoPeerGuide() {
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val wifiOn = wifi?.isWifiEnabled == true
-        val loc = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        val locOn = try {
-            loc?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
-                loc?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
-        } catch (e: Exception) { true }
-        val permOk = if (Build.VERSION.SDK_INT >= 33)
-            checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
-        else
-            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val checks = StringBuilder()
-        checks.append(if (wifiOn) "✅ WiFi menyala\n" else "❌ WiFi MATI — nyalakan WiFi di kedua HP\n")
-        checks.append(if (locOn) "✅ Lokasi menyala\n" else "❌ Lokasi mati — Android butuh lokasi menyala untuk WiFi Direct\n")
-        checks.append(if (permOk) "✅ Izin menemukan HP terdekat diizinkan\n" else "❌ Izin belum diizinkan — izinkan saat diminta\n")
-        AlertDialog.Builder(this)
-            .setTitle("Belum Ada HP Tujuan")
-            .setMessage(
-                "Pencarian sedang jalan terus di latar. Langkahnya:\n\n" +
-                "1. Di HP penerima, buka KirimKilat lalu tap TERIMA FILE.\n" +
-                "2. Paling gampang: dua HP di WiFi rumah yang sama.\n" +
-                "3. Tanpa WiFi rumah: penerima tap Hotspot + QR, pengirim gabung WiFi itu lalu tap Masukkan Kode.\n\n" +
-                checks.toString() +
-                "\nTutup panduan ini, daftar HP akan muncul sendiri begitu ketemu."
-            )
-            .setPositiveButton("Cari Terus") { _, _ -> startDiscovery(restart = true) }
-            .setNeutralButton("Masukkan Kode") { _, _ -> manualConnect() }
-            .setNegativeButton("Pengaturan WiFi") { _, _ ->
-                try { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) } catch (e: Exception) { }
-            }
-            .show()
-    }
-
-    private fun ensureDiscovery(): Discovery {
-        if (discovery == null) {
-            discovery = Discovery(this).apply {
-                onLog = { msg -> log(msg) }
-                onPeers = { peers -> runOnUiThread { showPeers(peers) } }
-            }
-        }
-        return discovery!!
-    }
-
-    private fun startDiscovery(restart: Boolean = false) {
-        val d = ensureDiscovery()
-        if (restart) d.restartUdp(deviceName()) else d.startUdp(deviceName())
-        d.startWifiDirect(deviceName())
-        searching = true
-        searchStartMs = System.currentTimeMillis()
-        uiHandler.removeCallbacks(searchTicker)
-        uiHandler.post(searchTicker)
-    }
-
-    private fun showPeers(peers: List<Peer>) {
-        peerCount = peers.size
-        peerBox.removeAllViews()
-        if (peers.isEmpty()) {
-            peerBox.addView(label("🔎 Sedang mencari… Belum ada HP ditemukan. Penerima sudah tap TERIMA FILE? Banner kuning di atas menunjukkan lama pencarian.", 14f))
-            return
-        }
-        for (peer in peers) {
-            val b = bigButton("📱 ${peer.name}  (${peer.via})", Color.parseColor("#7D6608")) {
-                onPeerTapped(peer)
-            }
-            peerBox.addView(b)
-        }
-    }
-
-    private fun onPeerTapped(peer: Peer) {
-        if (selected.isEmpty()) {
-            toast("Pilih file dulu ya")
-            log("Pilih file dulu, baru tap HP tujuan.")
-            return
-        }
-        if (peer.host.isNotBlank()) {
-            sendTo(peer.host, peer.port, peer.name)
-        } else {
-            log("Menyambungkan WiFi Direct ke ${peer.name}… Setujui di HP penerima bila diminta.")
-            ensureDiscovery().connectWifiDirect(peer.name) { host ->
-                if (host.isNotBlank()) {
-                    sendTo(host, Protocol.TCP_PORT, peer.name)
-                } else {
-                    log("WiFi Direct tersambung, HP ini jadi pusatnya. Di HP penerima tap TERIMA, " +
-                        "lalu kirim dari sana, atau pakai jalur Hotspot + QR.")
-                }
-            }
-        }
-    }
-
-    private fun manualConnect() {
-        val input = EditText(this)
-        input.hint = "Contoh: 192.168.1.5"
-        AlertDialog.Builder(this)
-            .setTitle("Masukkan Kode IP Penerima")
-            .setMessage("Lihat kode IP di layar HP penerima (mode TERIMA / Hotspot + QR).")
-            .setView(input)
-            .setPositiveButton("Kirim") { _, _ ->
-                val host = input.text.toString().trim()
-                if (host.isNotBlank()) sendTo(host, Protocol.TCP_PORT, host)
-            }
-            .setNegativeButton("Batal", null)
-            .show()
-    }
-
-    private fun transferListener(direction: String, otherName: String, isSend: Boolean = true): TransferListener =
-        object : TransferListener {
-            override fun onProgress(fileIndex: Int, totalFiles: Int, fileName: String,
-                                    bytesDone: Long, bytesTotal: Long, speedBps: Long, etaSec: Long) {
-                runOnUiThread {
-                    val pct = if (bytesTotal > 0) (bytesDone * 100 / bytesTotal).toInt() else 0
-                    progress.progress = pct
-                    val detail = "File ${fileIndex + 1} dari $totalFiles: $fileName\n" +
-                        "${fmtSize(bytesDone)} / ${fmtSize(bytesTotal)}  •  ${fmtSize(speedBps)}/detik  •  " +
-                        "sisa ±${etaSec} detik"
-                    status.text = "$direction $detail"
-                    if (overlay.visibility != View.VISIBLE) showOverlay(isSend, otherName)
-                    ovPercent.text = "$pct%"
-                    ovBar.progress = pct
-                    ovDetail.text = detail
-                }
-            }
-            override fun onDone(success: Boolean, message: String) {
-                TransferService.stop(this@MainActivity)
-                runOnUiThread { progress.progress = if (success) 100 else 0 }
-                log(message)
-                overlayDone(isSend, success, message)
-                History.add(this@MainActivity,
-                    (if (success) "✅ " else "❌ ") + "$direction $otherName — $message")
-                toast(message)
-            }
-            override fun onLog(msg: String) { log(msg) }
-        }
-
-    private fun sendTo(host: String, port: Int, peerName: String) {
-        val items = selected.toList()
-        try { ensureDiscovery().rememberPeer(peerName, host) } catch (e: Exception) { }
-        log("Menghubungi $peerName ($host)… Menunggu persetujuan penerima.")
-        TransferService.start(this)
-        Thread {
-            showOverlay(true, peerName)
-            Sender(this).send(host, port, deviceName(), items, transferListener("Mengirim ke", peerName, true))
-        }.start()
-    }
-
-    // ---------- terima ----------
-    private fun startReceive() {
-        if (receiving) {
-            log("Mode terima sudah jalan. Menunggu kiriman masuk…")
-            return
-        }
-        receiving = true
-        val ip = ensureDiscovery().localIp() ?: "?"
-        log("SIAP TERIMA ✅\nNama HP: ${deviceName()}\nKode IP: $ip\n" +
-            "Pengirim: pilih file lalu tap nama HP ini, atau Masukkan Kode $ip.\nMenunggu kiriman…")
-        startDiscovery()
-        TransferService.start(this)
-        Thread {
-            val r = Receiver(this)
-            receiver = r
-            val ok = r.serveOnce(deviceName(), { senderName, files ->
-                askAccept(senderName, files)
-            }, transferListener("Menerima dari", "pengirim", false))
-            receiving = false
-            if (!ok) TransferService.stop(this)
-        }.start()
-    }
-
-    private fun askAccept(senderName: String, files: List<IncomingFile>): Boolean {
-        lastSender = senderName
-        lastFiles = files
-        files.firstOrNull()?.let {
-            History.setLastReceived(this, senderName,
-                it.relativePath.ifBlank { it.name })
-        }
-        showOverlay(false, senderName)
-        val latch = CountDownLatch(1)
-        var answer = false
-        val total = files.sumOf { it.size }
-        val list = files.take(8).joinToString("\n") { "• ${it.relativePath} (${fmtSize(it.size)})" }
-        runOnUiThread {
-            AlertDialog.Builder(this)
-                .setTitle("Kiriman dari $senderName")
-                .setMessage("${files.size} file, total ${fmtSize(total)}\n$list\n\nTerima file ini?")
-                .setPositiveButton("TERIMA") { _, _ -> answer = true; latch.countDown() }
-                .setNegativeButton("TOLAK") { _, _ -> answer = false; latch.countDown() }
-                .setCancelable(false)
-                .show()
-        }
-        latch.await(120, TimeUnit.SECONDS)
-        return answer
-    }
-
-    // ---------- hotspot + QR ----------
-    private fun startHotspotQr() {
-        log("Menyalakan hotspot lokal…")
-        ensureDiscovery().startHotspot { ssid, password, ip ->
-            runOnUiThread {
-                val payload = "KIRIMKILAT|ssid=$ssid|pass=$password|ip=$ip|port=${Protocol.TCP_PORT}"
-                val img = ImageView(this)
-                try { img.setImageBitmap(QrUtil.bitmap(payload)) } catch (e: Exception) { }
-                val box = LinearLayout(this)
-                box.orientation = LinearLayout.VERTICAL
-                box.addView(img)
-                val t = label("Di HP pengirim: gabung WiFi \"$ssid\" kata sandi \"$password\", " +
-                    "lalu di KirimKilat tap Masukkan Kode dan isi: $ip", 16f)
-                box.addView(t)
-                AlertDialog.Builder(this)
-                    .setTitle("Hotspot Siap")
-                    .setView(box)
-                    .setPositiveButton("Siap Terima") { _, _ -> startReceive() }
-                    .setNegativeButton("Tutup", null)
-                    .show()
-            }
-        }
-    }
-
-    // ---------- laptop / browser ----------
-    private fun startLaptop() {
-        if (httpShare != null) {
-            httpShare?.stop(); httpShare = null
-            log("Mode laptop dimatikan.")
-            return
-        }
-        val hs = HttpShare(this)
-        hs.onLog = { msg -> log(msg) }
-        hs.onReceived = { name ->
-            log("File diterima dari browser: $name\nMasuk ke Download/KirimKilat/Dari Browser/")
-            History.add(this, "✅ Menerima dari browser — $name")
-            toast("Diterima: $name")
-        }
-        httpShare = hs
-        val url = hs.start(shareItems = selected.toList())
-        if (url == null) {
-            httpShare = null
-            log("Gagal menyalakan mode laptop. Pastikan WiFi menyala dan HP terhubung ke WiFi yang sama dengan laptop.")
-            return
-        }
-        TransferService.start(this)
-        val img = ImageView(this)
-        try { img.setImageBitmap(QrUtil.bitmap(url)) } catch (e: Exception) { }
-        val box = LinearLayout(this)
-        box.orientation = LinearLayout.VERTICAL
-        box.addView(img)
-        box.addView(label("Di laptop/HP lain (satu WiFi), buka browser ke:\n$url\n\n" +
-            "Di sana bisa unduh file yang kamu pilih di sini, dan unggah file ke HP ini.\n" +
-            "Tap KE LAPTOP lagi untuk mematikan.", 16f))
-        AlertDialog.Builder(this)
-            .setTitle("Mode Laptop Siap")
-            .setView(box)
-            .setPositiveButton("Oke", null)
-            .show()
-        log("Mode laptop jalan di $url")
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        searching = false
-        uiHandler.removeCallbacks(searchTicker)
-        discovery?.stopUdp()
-        discovery?.stopWifiDirect()
-        discovery?.stopHotspot()
-        receiver?.stop()
-        httpShare?.stop()
     }
 }

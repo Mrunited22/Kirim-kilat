@@ -28,23 +28,21 @@ Android 7 (API 24) ke atas, satu APK untuk semua HP.
 > WiFi yang ada (5GHz jauh lebih cepat dari 2.4GHz; HP lama mentok di hardware-nya).
 > Sambungan antar HP wajib dites user dengan 2 HP, lalu diperbaiki dari hasil tes.
 
-## Cara pakai keluarga
+## Cara pakai keluarga (v2.0 — sesimple SHAREit)
 
-1. **Terima:** tap `TERIMA FILE`, tunggu, setujui kiriman masuk.
-2. **Kirim:** pilih file (kategori / folder), tap nama HP tujuan yang muncul.
-3. Paling gampang: dua HP di WiFi rumah yang sama.
-4. Tanpa WiFi rumah: penerima tap `Hotspot + QR`, pengirim gabung ke hotspot
-   itu lalu tap `Masukkan Kode` dan isi IP yang tampil. Atau pakai WiFi Direct
-   lewat `Cari HP Lagi`.
-5. **Laptop:** tap `KE LAPTOP`, buka alamat yang muncul di browser laptop
-   (satu WiFi) untuk unduh/unggah.
+Layar utama cuma dua tombol besar: **KIRIM** dan **TERIMA**.
+
+1. **Kirim:** tap KIRIM → centang file/folder (tekan lama folder untuk
+   centang, tap folder untuk masuk) → Kirim Sekarang → tap avatar HP
+   penerima yang muncul di radar. Selesai.
+2. **Terima:** tap TERIMA → tunggu dengan avatar sendiri besar di tengah →
+   kiriman masuk, tap TERIMA besar → Buka File / Lihat Folder.
+3. Sambungan (satu WiFi, WiFi Direct, hotspot) jalan otomatis di belakang.
+   IP/QR/kode hanya ada di menu kecil "Tidak ketemu? Cara lain".
+4. **Laptop:** menu "Cara lain" → lewat laptop (browser).
 
 Izin lokasi diminta Android untuk menemukan HP terdekat (WiFi Direct).
 KirimKilat tidak melacak lokasi. Di Android 13+ izinnya "perangkat WiFi terdekat".
-
-Catatan QR: aplikasi menampilkan QR (hotspot & URL laptop). Scan QR dari dalam
-aplikasi belum ada (decoder kamera berat); gunakan kamera bawaan HP untuk URL
-laptop, dan input kode IP manual untuk hotspot. Ini disengaja agar aplikasi ringan.
 
 ## Protokol TCP (port 47821, discovery UDP 47822, HTTP 47823)
 
