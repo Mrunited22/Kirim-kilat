@@ -88,3 +88,4 @@ APK tidak di-build lokal. Langkah user:
 - LocalOnlyHotspot butuh Android 8+; di Android 7 nyalakan hotspot manual
   lalu pakai kode IP.
 - Kecepatan tergantung WiFi kedua HP; HP lama tanpa 5GHz akan lebih lambat.
+
