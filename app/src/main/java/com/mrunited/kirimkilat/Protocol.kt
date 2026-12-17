@@ -1,5 +1,6 @@
 package com.mrunited.kirimkilat
 
+import android.app.ActivityManager
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -138,10 +139,37 @@ private const val STREAM_MAGIC = "KIRIMKILAT1-STREAM"
 private const val CHUNK = 256 * 1024            // chunk streaming + buffer IO
 private const val SOCKET_BUFFER = 1024 * 1024   // buffer kirim/terima socket
 private const val MAX_STREAMS = 4               // stream paralel maksimum
+
+/**
+ * Jumlah stream adaptif 1-4 menurut RAM + core HP ini, supaya HP lemah
+ * tidak freeze saat transfer. Protokol tidak berubah: tiap stream tetap
+ * koneksi terpisah, pihak lawan tidak peduli jumlahnya.
+ */
+private fun adaptiveStreams(context: Context): Int {
+    val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+    var totalMem = 0L
+    var lowRam = false
+    try {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        if (am != null) {
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            totalMem = info.totalMem
+            lowRam = am.isLowRamDevice
+        }
+    } catch (e: Exception) { }
+    val byRam = when {
+        lowRam || (totalMem in 1 until 2_000_000_000L) -> 1
+        totalMem in 1 until 3_500_000_000L -> 2
+        totalMem in 1 until 6_500_000_000L -> 3
+        else -> MAX_STREAMS
+    }
+    return minOf(byRam, cores, MAX_STREAMS).coerceAtLeast(1)
+}
 private const val MAX_RECONNECT = 3             // sambung ulang per file
 private const val MAX_FILES = 10_000
 private const val GZIP_MIN_SIZE = 64L * 1024    // di bawah ini GZIP tidak sepadan
-private const val PROGRESS_THROTTLE_MS = 200L
+private const val PROGRESS_THROTTLE_MS = 250L  // maks ~4x/detik ke UI
 private const val CONNECT_TIMEOUT_MS = 15_000
 private const val HANDSHAKE_TIMEOUT_MS = 30_000
 private const val ACCEPT_WAIT_TIMEOUT_MS = 300_000  // menunggu user penerima menekan TERIMA
@@ -611,15 +639,16 @@ class Sender(private val context: android.content.Context) {
                 tracker.setInitial(i, if (offset in 0..prepared[i].size) offset else 0)
             }
             val resumed = offsets.count { it > 0 }
+            val streamCount = min(adaptiveStreams(appContext), prepared.size).coerceAtLeast(1)
             safeLog(
                 listener, logLock,
                 "Penerima menyetujui. Mengirim ${prepared.size} file " +
-                    "(${formatBytes(totalBytes)}), maks $MAX_STREAMS stream paralel" +
+                    "(${formatBytes(totalBytes)}), maks $streamCount stream paralel" +
                     if (resumed > 0) ", $resumed file melanjutkan dari posisi sebelumnya." else "."
             )
 
             // File terbesar didahulukan agar stream paralel selesai berbarengan.
-            val executor = Executors.newFixedThreadPool(min(MAX_STREAMS, prepared.size)) { r ->
+            val executor = Executors.newFixedThreadPool(streamCount) { r ->
                 Thread(r, "KirimKilat-Sender").apply { isDaemon = true }
             }
             var firstError: String? = null
@@ -673,9 +702,11 @@ class Sender(private val context: android.content.Context) {
         runCatching { listener.onDone(success, message) }
     }
 
-    /** Hitung SHA-256 + ukuran sebenarnya semua file, paralel maks 4 thread. */
+    /** Hitung SHA-256 + ukuran sebenarnya di background, maks 2 thread
+     *  (lebih dari itu cuma rebutan baca storage di HP lemah). */
     private fun prepare(items: List<SendItem>): List<PreparedItem> {
-        val executor = Executors.newFixedThreadPool(min(MAX_STREAMS, items.size)) { r ->
+        val hashThreads = min(min(adaptiveStreams(appContext), 2), items.size).coerceAtLeast(1)
+        val executor = Executors.newFixedThreadPool(hashThreads) { r ->
             Thread(r, "KirimKilat-Hash").apply { isDaemon = true }
         }
         try {
@@ -1156,7 +1187,7 @@ class Receiver(private val context: android.content.Context) {
                         monitor.name = "KirimKilat-Control"
                         monitor.start()
 
-                        val pool = Executors.newFixedThreadPool(MAX_STREAMS) { r ->
+                        val pool = Executors.newFixedThreadPool(adaptiveStreams(appContext)) { r ->
                             Thread(r, "KirimKilat-Receiver").apply { isDaemon = true }
                         }
                         executor = pool

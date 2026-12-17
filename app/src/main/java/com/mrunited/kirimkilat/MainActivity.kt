@@ -9,33 +9,50 @@ import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.TextUtils
+import android.util.LruCache
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.animation.DecelerateInterpolator
 import android.webkit.MimeTypeMap
+import android.widget.AbsListView
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -55,7 +72,10 @@ class MainActivity : Activity() {
     private lateinit var ovBar: ProgressBar
     private lateinit var ovButtons: LinearLayout
     private var ovAnimator: ObjectAnimator? = null
-    private val pulseAnimators = mutableListOf<ObjectAnimator>()
+    // Satu animator per cincin radar (scale+alpha sekaligus), bukan tiga.
+    private val pulseAnimators = mutableListOf<ValueAnimator>()
+    private val pulseRings = mutableListOf<View>()
+    @Volatile private var uiActive = true
 
     private enum class Screen { HOME, PICK, RADAR, RECEIVE }
     private var screen = Screen.HOME
@@ -63,11 +83,37 @@ class MainActivity : Activity() {
     private val selectedPaths = linkedSetOf<String>()          // path file/folder tercentang
     private val selectedSaf = mutableListOf<SendItem>()        // dari file manager HP (cadangan)
     private var currentDir: File? = null                       // null = daftar folder utama
-    private lateinit var pickList: LinearLayout
+    private lateinit var pickList: ListView
+    private lateinit var pickAdapter: PickAdapter
+    private lateinit var pickEmpty: TextView
     private lateinit var pickTitle: TextView
     private lateinit var pickCount: Button
+    @Volatile private var pickGen = 0
+    @Volatile private var thumbScrolling = false
+    // Baca folder: 1 thread agar urutan hasil tidak balapan.
+    private val listingExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "kirimkilat-listing").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1 }
+    }
+    // Thumbnail: 2 thread prioritas rendah, cukup untuk scroll mulus.
+    private val thumbExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "kirimkilat-thumb").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 2 }
+    }
+    private val thumbInFlight: MutableSet<String> =
+        Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val thumbFailed: MutableSet<String> =
+        Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val thumbCache: LruCache<String, Bitmap> = run {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024).toInt()
+        val sizeKb = minOf(maxKb / 8, 16 * 1024).coerceAtLeast(2 * 1024)
+        object : LruCache<String, Bitmap>(sizeKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+        }
+    }
+    // Cache listing folder (path -> waktu + isi), maks 24 folder, TTL singkat.
+    private val listingCache = LinkedHashMap<String, Pair<Long, List<FileEntry>>>()
 
     private var peers: List<Peer> = emptyList()
+    private var peersSignature = ""
     private lateinit var radarPeers: LinearLayout
     private lateinit var radarStatus: TextView
 
@@ -102,9 +148,27 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        uiActive = false
+        // Animasi berhenti saat layar tidak aktif: hemat CPU/baterai.
+        stopPulses()
+        ovAnimator?.cancel()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        uiActive = true
+        resumePulses()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        pickGen++
         stopPulses()
+        listingExecutor.shutdownNow()
+        thumbExecutor.shutdownNow()
+        thumbCache.evictAll()
         discovery?.stopUdp(); discovery?.stopWifiDirect(); discovery?.stopHotspot()
         receiver?.stop(); httpShare?.stop()
     }
@@ -151,7 +215,7 @@ class MainActivity : Activity() {
     private fun smallLink(text: String, onClick: () -> Unit): TextView {
         val t = label(text, 14f, false, "#5D6D7E")
         t.gravity = Gravity.CENTER; t.setPadding(dp(10), dp(14), dp(10), dp(14))
-        pressAnim(t); t.setOnClickListener { onClick() }
+        t.setOnClickListener { onClick() }
         return t
     }
 
@@ -167,10 +231,37 @@ class MainActivity : Activity() {
     private fun setScreen(s: Screen, view: View) {
         screen = s; stopPulses()
         screenBox.removeAllViews(); screenBox.addView(view)
-        view.alpha = 0f; view.animate().alpha(1f).setDuration(220).start()
+        view.alpha = 0f; view.animate().alpha(1f).setDuration(150).start()
+        // Avatar layar baru dibangun sebelum setScreen (animatornya ikut
+        // ter-cancel di atas): nyalakan lagi setelah view terpasang.
+        // Cincin layar lama sudah tidak terpasang dan dibuang resumePulses.
+        view.post { resumePulses() }
     }
 
     private fun stopPulses() { pulseAnimators.forEach { it.cancel() }; pulseAnimators.clear() }
+
+    private fun startPulse(ring: View) {
+        if (!uiActive) return  // dinyalakan lagi oleh onResume
+        // Satu ValueAnimator menggerakkan scaleX+scaleY+alpha bersamaan.
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1600
+            repeatCount = ValueAnimator.INFINITE
+            addUpdateListener { a ->
+                val t = a.animatedValue as Float
+                val scale = 1f + 0.45f * t
+                ring.scaleX = scale; ring.scaleY = scale
+                ring.alpha = 0.55f * (1f - t)
+            }
+            start()
+        }
+        pulseAnimators += anim
+    }
+
+    private fun resumePulses() {
+        if (!uiActive || pulseAnimators.isNotEmpty()) return
+        pulseRings.removeAll { !it.isAttachedToWindow }
+        pulseRings.forEach { startPulse(it) }
+    }
 
     /** Avatar lingkaran besar berdenyut (radar). */
     private fun avatarCircle(text: String, color: String, sizeDp: Int, pulse: Boolean = true): FrameLayout {
@@ -184,12 +275,8 @@ class MainActivity : Activity() {
             rbg.setStroke(dp(3), Color.parseColor(color))
             ring.background = rbg; ring.alpha = 0.55f
             wrap.addView(ring, FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp), Gravity.CENTER))
-            pulseAnimators += ObjectAnimator.ofFloat(ring, "scaleX", 1f, 1.45f).apply {
-                duration = 1100; repeatCount = ValueAnimator.INFINITE; start() }
-            pulseAnimators += ObjectAnimator.ofFloat(ring, "scaleY", 1f, 1.45f).apply {
-                duration = 1100; repeatCount = ValueAnimator.INFINITE; start() }
-            pulseAnimators += ObjectAnimator.ofFloat(ring, "alpha", 0.55f, 0f).apply {
-                duration = 1100; repeatCount = ValueAnimator.INFINITE; start() }
+            pulseRings += ring
+            startPulse(ring)
         }
         val circle = TextView(this); circle.text = text; circle.gravity = Gravity.CENTER
         circle.textSize = (sizeDp / 3.2f); circle.setTextColor(Color.WHITE)
@@ -213,7 +300,7 @@ class MainActivity : Activity() {
         root.addView(title)
         val me = label("HP ini: ${deviceName()}  ✏️", 14f, false, "#5D6D7E")
         me.gravity = Gravity.CENTER; me.setPadding(0, dp(6), 0, dp(28))
-        pressAnim(me); me.setOnClickListener { renameDevice() }
+        me.setOnClickListener { renameDevice() }
         root.addView(me)
 
         root.addView(bigButton("📤  KIRIM", "#2E86C1", 110) { openPicker() })
@@ -237,11 +324,120 @@ class MainActivity : Activity() {
             .setNegativeButton("Batal", null).show()
     }
 
-    // ---------- PILIH FILE: satu layar, tekan lama = centang ----------
+    // ---------- PILIH FILE: ListView recycling, baca folder di background ----------
     private fun storageRoot(): File = Environment.getExternalStorageDirectory()
 
     private fun isInsideStorage(f: File): Boolean =
         f.absolutePath.startsWith(storageRoot().absolutePath) && f.absolutePath != storageRoot().absolutePath
+
+    /** Data baris yang sudah dihitung di background (UI tidak menyentuh disk). */
+    private data class FileEntry(val file: File, val isDir: Boolean, val size: Long, val ext: String) {
+        val path: String get() = file.absolutePath
+        val isImage: Boolean get() = ext in IMAGE_EXTS
+        val isVideo: Boolean get() = ext in VIDEO_EXTS
+    }
+
+    private class RowHolder(
+        val row: LinearLayout, val thumb: ImageView, val thumbIcon: TextView,
+        val name: TextView, val sub: TextView, val mark: TextView
+    )
+
+    private inner class PickAdapter : BaseAdapter() {
+        var entries: List<FileEntry> = emptyList()
+        override fun getCount(): Int = entries.size
+        override fun getItem(position: Int): FileEntry = entries[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+        override fun hasStableIds(): Boolean = false
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val holder: RowHolder
+            if (convertView == null) {
+                holder = buildRow()
+                holder.row.tag = holder
+            } else {
+                holder = convertView.tag as RowHolder
+            }
+            bindRow(holder, entries[position])
+            return holder.row
+        }
+
+        private fun buildRow(): RowHolder {
+            val row = LinearLayout(this@MainActivity)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(dp(10), dp(8), dp(12), dp(8))
+
+            // Kotak thumbnail tetap 56dp: foto/video asli, atau ikon ringan.
+            val thumbBox = FrameLayout(this@MainActivity)
+            val thumbBg = GradientDrawable(); thumbBg.cornerRadius = dp(14).toFloat()
+            thumbBg.setColor(Color.parseColor("#EBF5FB"))
+            thumbBox.background = thumbBg
+            thumbBox.clipToOutline = true
+            thumbBox.outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(14).toFloat())
+                }
+            }
+            val thumb = ImageView(this@MainActivity)
+            thumb.scaleType = ImageView.ScaleType.CENTER_CROP
+            thumbBox.addView(thumb, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            val thumbIcon = label("", 26f); thumbIcon.gravity = Gravity.CENTER
+            thumbBox.addView(thumbIcon, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            row.addView(thumbBox, LinearLayout.LayoutParams(dp(56), dp(56)))
+
+            val texts = LinearLayout(this@MainActivity); texts.orientation = LinearLayout.VERTICAL
+            texts.setPadding(dp(12), 0, dp(8), 0)
+            val name = label("", 16f, true); name.maxLines = 1
+            name.ellipsize = TextUtils.TruncateAt.END
+            val sub = label("", 13f, false, "#808B96")
+            texts.addView(name); texts.addView(sub)
+            row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val mark = label("", 22f, true)
+            row.addView(mark)
+            return RowHolder(row, thumb, thumbIcon, name, sub, mark)
+        }
+
+        private fun bindRow(holder: RowHolder, e: FileEntry) {
+            val checked = e.path in selectedPaths
+            val bg = GradientDrawable(); bg.cornerRadius = dp(16).toFloat()
+            bg.setColor(Color.parseColor(if (checked) "#D5F5E3" else "#FFFFFF"))
+            if (checked) bg.setStroke(dp(2), Color.parseColor("#27AE60"))
+            holder.row.background = bg
+            holder.name.text = e.file.name
+            holder.sub.text = if (e.isDir) "Folder" else fmtSize(e.size)
+            holder.mark.text = if (checked) "✅" else if (e.isDir) "›" else "○"
+            holder.mark.setTextColor(Color.parseColor(if (checked) "#27AE60" else "#B0BEC5"))
+            holder.thumbIcon.text = when {
+                e.isDir -> "📁"
+                e.isImage -> "🖼"
+                e.isVideo -> "🎬"
+                e.ext in listOf("mp3", "wav", "ogg", "m4a") -> "🎵"
+                e.ext == "apk" -> "📱"
+                e.ext in listOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt") -> "📄"
+                else -> "📦"
+            }
+            if (e.isImage || e.isVideo) loadThumbnail(holder, e) else {
+                holder.thumb.tag = null
+                holder.thumb.setImageBitmap(null)
+                holder.thumbIcon.visibility = View.VISIBLE
+            }
+            holder.row.setOnClickListener {
+                if (e.isDir && e.path !in selectedPaths) { currentDir = e.file; renderPick() }
+                else toggleSelect(e.file)
+            }
+            holder.row.setOnLongClickListener { toggleSelect(e.file); true }
+            // Tap thumbnail foto/video = pratinjau besar (tidak mengubah centang).
+            val thumbBox = holder.thumb.parent as View
+            if (e.isImage || e.isVideo) {
+                thumbBox.setOnClickListener { showPreview(e) }
+            } else {
+                thumbBox.setOnClickListener(null)
+                thumbBox.isClickable = false
+            }
+        }
+    }
 
     private fun openPicker() {
         requestPermissions()
@@ -252,17 +448,35 @@ class MainActivity : Activity() {
         val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL
         head.gravity = Gravity.CENTER_VERTICAL
         val back = label("‹", 34f, true, "#2E86C1"); back.setPadding(dp(8), 0, dp(14), 0)
-        pressAnim(back); back.setOnClickListener { onBackPressed() }
+        back.setOnClickListener { onBackPressed() }
         head.addView(back)
         pickTitle = label("Pilih yang mau dikirim", 21f, true)
         head.addView(pickTitle)
         root.addView(head)
-        val tip = label("Tap folder untuk masuk • tekan lama untuk centang • tap file untuk centang", 13f, false, "#5D6D7E")
+        val tip = label("Tap folder untuk masuk • tekan lama untuk centang • tap foto untuk lihat", 13f, false, "#5D6D7E")
         tip.setPadding(dp(4), dp(2), 0, dp(8)); root.addView(tip)
 
-        pickList = LinearLayout(this); pickList.orientation = LinearLayout.VERTICAL
-        val scroll = ScrollView(this); scroll.addView(pickList)
-        root.addView(scroll, LinearLayout.LayoutParams(
+        pickEmpty = label("", 15f, false, "#5D6D7E")
+        pickEmpty.gravity = Gravity.CENTER
+        pickEmpty.setPadding(dp(16), dp(28), dp(16), dp(28))
+        pickEmpty.visibility = View.GONE
+        root.addView(pickEmpty)
+
+        pickAdapter = PickAdapter()
+        pickList = ListView(this)
+        pickList.adapter = pickAdapter
+        pickList.divider = null
+        pickList.dividerHeight = dp(8)
+        pickList.setPadding(0, dp(4), 0, dp(4))
+        pickList.clipToPadding = false
+        // Scroll cepat: jangan decode thumbnail untuk baris yang cuma lewat.
+        pickList.setOnScrollListener(object : AbsListView.OnScrollListener {
+            override fun onScrollStateChanged(view: AbsListView?, state: Int) {
+                thumbScrolling = state == AbsListView.OnScrollListener.SCROLL_STATE_FLING
+            }
+            override fun onScroll(view: AbsListView?, first: Int, count: Int, total: Int) { }
+        })
+        root.addView(pickList, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         pickCount = bigButton("Kirim Sekarang", "#2E86C1", 68) { goRadar() }
@@ -272,75 +486,209 @@ class MainActivity : Activity() {
         renderPick()
     }
 
-    private fun mainFolders(): List<File> {
-        val names = listOf("Download", "DCIM", "Pictures", "Movies", "Music", "Documents",
-            "WhatsApp/Media", "Android/media/com.whatsapp/WhatsApp/Media")
-        val out = mutableListOf<File>()
-        for (n in names) { val f = File(storageRoot(), n); if (f.isDirectory) out.add(f) }
-        if (out.isEmpty()) storageRoot().listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }
-            ?.sortedBy { it.name.lowercase() }?.let { out.addAll(it) }
-        return out
+    /** Dipanggil HANYA dari background thread. */
+    private fun listEntries(dir: File?): List<FileEntry> {
+        val files: List<File> = if (dir == null) {
+            val names = listOf("Download", "DCIM", "Pictures", "Movies", "Music", "Documents",
+                "WhatsApp/Media", "Android/media/com.whatsapp/WhatsApp/Media")
+            val out = mutableListOf<File>()
+            for (n in names) { val f = File(storageRoot(), n); if (f.isDirectory) out.add(f) }
+            if (out.isEmpty()) storageRoot().listFiles()
+                ?.filter { it.isDirectory && !it.name.startsWith(".") }
+                ?.sortedBy { it.name.lowercase() }?.let { out.addAll(it) }
+            out
+        } else {
+            dir.listFiles()?.filter { !it.name.startsWith(".") } ?: emptyList()
+        }
+        // isDirectory/length di sini (background), bukan saat bind baris.
+        val entries = files.map { f ->
+            val isDir = f.isDirectory
+            FileEntry(f, isDir, if (isDir) 0L else f.length(), f.extension.lowercase())
+        }
+        return if (dir == null) entries
+        else entries.sortedWith(compareBy({ !it.isDir }, { it.file.name.lowercase() }))
     }
 
     private fun renderPick() {
+        if (!::pickAdapter.isInitialized) return
         pickTitle.text = currentDir?.name ?: "Pilih yang mau dikirim"
-        pickList.removeAllViews()
-        val entries: List<File> = if (currentDir == null) mainFolders()
-            else (currentDir!!.listFiles()?.filter { !it.name.startsWith(".") }
-                ?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList())
-        if (entries.isEmpty()) {
-            val e = label("Folder ini kosong / tidak bisa dibaca.\nPakai \"Buka file manager HP\" di bawah ya.", 15f, false, "#5D6D7E")
-            e.gravity = Gravity.CENTER; e.setPadding(dp(16), dp(32), dp(16), dp(32))
-            pickList.addView(e)
-        }
-        for (f in entries) pickList.addView(fileRow(f))
         refreshPickCount()
+        val dir = currentDir
+        val cacheKey = dir?.absolutePath ?: "<root>"
+        val cached = synchronized(listingCache) { listingCache[cacheKey] }
+        if (cached != null && System.currentTimeMillis() - cached.first < LISTING_TTL_MS) {
+            pickGen++
+            showEntries(cached.second)
+            return
+        }
+        // Tampilkan status memuat tanpa membekukan UI; hasil lama dibersihkan
+        // supaya tidak salah tap folder sebelumnya.
+        val gen = ++pickGen
+        pickAdapter.entries = emptyList(); pickAdapter.notifyDataSetChanged()
+        pickEmpty.text = "Membuka folder…"
+        pickEmpty.visibility = View.VISIBLE
+        try { listingExecutor.execute {
+            val entries = try { listEntries(dir) } catch (e: Exception) { emptyList() }
+            // Hasil kosong tidak di-cache: bisa jadi izin baru saja diberikan.
+            if (entries.isNotEmpty()) synchronized(listingCache) {
+                listingCache[cacheKey] = Pair(System.currentTimeMillis(), entries)
+                while (listingCache.size > 24) {
+                    val eldest = listingCache.keys.firstOrNull() ?: break
+                    listingCache.remove(eldest)
+                }
+            }
+            runOnUiThread {
+                // Abaikan hasil basi (user sudah pindah folder / layar).
+                if (gen != pickGen || screen != Screen.PICK) return@runOnUiThread
+                showEntries(entries)
+            }
+        } } catch (e: Exception) { /* activity sudah ditutup */ }
     }
 
-    private fun fileRow(f: File): LinearLayout {
-        val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL
-        row.gravity = Gravity.CENTER_VERTICAL
-        row.setPadding(dp(12), dp(13), dp(12), dp(13))
-        val checked = f.absolutePath in selectedPaths
-        val bg = GradientDrawable(); bg.cornerRadius = dp(16).toFloat()
-        bg.setColor(Color.parseColor(if (checked) "#D5F5E3" else "#FFFFFF"))
-        if (checked) bg.setStroke(dp(2), Color.parseColor("#27AE60"))
-        row.background = RippleDrawable(ColorStateList.valueOf(Color.argb(50, 46, 134, 193)), bg, null)
-        val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT)
-        lp.setMargins(0, dp(4), 0, dp(4)); row.layoutParams = lp
-        pressAnim(row)
-
-        val icon = label(when {
-            f.isDirectory -> "📁"
-            f.extension.lowercase() in listOf("jpg","jpeg","png","gif","webp") -> "🖼"
-            f.extension.lowercase() in listOf("mp4","mkv","mov","3gp") -> "🎬"
-            f.extension.lowercase() in listOf("mp3","wav","ogg","m4a") -> "🎵"
-            f.extension.lowercase() == "apk" -> "📱"
-            f.extension.lowercase() in listOf("pdf","doc","docx","xls","xlsx","ppt","pptx","txt") -> "📄"
-            else -> "📦"
-        }, 26f)
-        row.addView(icon)
-        val texts = LinearLayout(this); texts.orientation = LinearLayout.VERTICAL
-        texts.setPadding(dp(12), 0, dp(8), 0)
-        texts.addView(label(f.name, 17f, true))
-        texts.addView(label(if (f.isDirectory) "Folder" else fmtSize(f.length()), 13f, false, "#808B96"))
-        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(label(if (checked) "✅" else if (f.isDirectory) "›" else "○", 22f, true,
-            if (checked) "#27AE60" else "#B0BEC5"))
-
-        row.setOnClickListener {
-            if (f.isDirectory && f.absolutePath !in selectedPaths) { currentDir = f; renderPick() }
-            else toggleSelect(f)
+    private fun showEntries(entries: List<FileEntry>) {
+        pickAdapter.entries = entries
+        pickAdapter.notifyDataSetChanged()
+        if (entries.isEmpty()) {
+            pickEmpty.text = "Folder ini kosong / tidak bisa dibaca.\nPakai \"Buka file manager HP\" di bawah ya."
+            pickEmpty.visibility = View.VISIBLE
+        } else {
+            pickEmpty.visibility = View.GONE
         }
-        row.setOnLongClickListener { toggleSelect(f); true }
-        return row
+        refreshPickCount()
     }
 
     private fun toggleSelect(f: File) {
         if (f.absolutePath in selectedPaths) selectedPaths.remove(f.absolutePath)
         else selectedPaths.add(f.absolutePath)
-        renderPick()
+        // Cukup gambar ulang baris yang terlihat; tidak baca ulang folder.
+        if (::pickAdapter.isInitialized) pickAdapter.notifyDataSetChanged()
+        refreshPickCount()
+    }
+
+    // ---------- thumbnail foto/video asli (async + LruCache) ----------
+    private fun loadThumbnail(holder: RowHolder, e: FileEntry) {
+        holder.thumb.tag = e.path
+        val cached = thumbCache.get(e.path)
+        if (cached != null) {
+            holder.thumb.setImageBitmap(cached)
+            holder.thumbIcon.visibility = View.GONE
+            return
+        }
+        holder.thumb.setImageBitmap(null)
+        holder.thumbIcon.visibility = View.VISIBLE
+        if (e.path in thumbFailed) return
+        if (thumbScrolling) {
+            // Sedang fling: tunda sebentar, coba lagi sampai scroll reda.
+            holder.thumb.postDelayed({
+                if (holder.thumb.tag == e.path) loadThumbnail(holder, e)
+            }, 180)
+            return
+        }
+        if (!thumbInFlight.add(e.path)) return
+        try { thumbExecutor.execute {
+            val bmp = try { decodeThumb(e, dp(112)) } catch (ex: Exception) { null }
+            thumbInFlight.remove(e.path)
+            if (bmp == null) {
+                if (thumbFailed.size > 500) thumbFailed.clear()
+                thumbFailed.add(e.path)
+            }
+            if (bmp != null) thumbCache.put(e.path, bmp)
+            runOnUiThread {
+                // View mungkin sudah di-recycle untuk file lain: cek tag.
+                if (bmp != null && holder.thumb.tag == e.path) {
+                    holder.thumb.setImageBitmap(bmp)
+                    holder.thumbIcon.visibility = View.GONE
+                }
+            }
+        } } catch (ex: Exception) { thumbInFlight.remove(e.path) }
+    }
+
+    /** Decode hemat memori: downsample mendekati ukuran target. Background only. */
+    private fun decodeThumb(e: FileEntry, targetPx: Int): Bitmap? {
+        if (e.isVideo) return videoThumb(e.path, targetPx)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(e.path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= targetPx &&
+            bounds.outHeight / (sample * 2) >= targetPx) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val bmp = BitmapFactory.decodeFile(e.path, opts) ?: return null
+        return applyExifRotation(e.path, bmp)
+    }
+
+    private fun applyExifRotation(path: String, bmp: Bitmap): Bitmap {
+        return try {
+            val orientation = ExifInterface(path)
+                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            val degrees = when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+            if (degrees == 0f) bmp else {
+                val m = Matrix(); m.postRotate(degrees)
+                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                if (rotated !== bmp) bmp.recycle()
+                rotated
+            }
+        } catch (e: Exception) { bmp }
+    }
+
+    private fun videoThumb(path: String, targetPx: Int): Bitmap? {
+        var retriever: MediaMetadataRetriever? = null
+        return try {
+            retriever = MediaMetadataRetriever()
+            retriever.setDataSource(path)
+            if (Build.VERSION.SDK_INT >= 27) {
+                // Jaga aspek rasio: kotak targetPx x targetPx, sisi panjang = targetPx.
+                val vw = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: targetPx
+                val vh = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: targetPx
+                val scale = targetPx.toFloat() / maxOf(vw, vh).coerceAtLeast(1)
+                val w = (vw * scale).toInt().coerceAtLeast(1)
+                val h = (vh * scale).toInt().coerceAtLeast(1)
+                retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, w, h)
+            } else {
+                @Suppress("DEPRECATION")
+                ThumbnailUtils.createVideoThumbnail(path, MediaStore.Video.Thumbnails.MINI_KIND)
+            }
+        } catch (e: Exception) {
+            null
+        } finally {
+            try { retriever?.release() } catch (e: Exception) { }
+        }
+    }
+
+    private fun showPreview(e: FileEntry) {
+        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+        box.gravity = Gravity.CENTER_HORIZONTAL; box.setPadding(dp(16), dp(12), dp(16), dp(8))
+        val img = ImageView(this)
+        img.adjustViewBounds = true
+        img.scaleType = ImageView.ScaleType.FIT_CENTER
+        img.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(380))
+        box.addView(img)
+        val cap = label("${e.file.name}\n${fmtSize(e.size)}", 14f, false, "#5D6D7E")
+        cap.gravity = Gravity.CENTER; cap.setPadding(0, dp(8), 0, 0)
+        box.addView(cap)
+        val dlg = AlertDialog.Builder(this).setView(box)
+            .setPositiveButton("Tutup", null)
+            .setNeutralButton(if (e.path in selectedPaths) "Batal centang" else "Centang file ini") { _, _ ->
+                toggleSelect(e.file)
+            }
+            .create()
+        dlg.show()
+        // Pratinjau besar tetap downsample (maks ~1024px) di background.
+        try { thumbExecutor.execute {
+            val bmp = try { decodeThumb(e, 1024) } catch (ex: Exception) { null }
+            runOnUiThread { if (dlg.isShowing && bmp != null) img.setImageBitmap(bmp) }
+        } } catch (ex: Exception) { /* activity sudah ditutup */ }
     }
 
     private fun selectedCount(): Int = selectedPaths.size + selectedSaf.size
@@ -422,7 +770,7 @@ class MainActivity : Activity() {
         val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL
         head.gravity = Gravity.CENTER_VERTICAL
         val back = label("‹", 34f, true, "#2E86C1"); back.setPadding(dp(8), 0, dp(14), 0)
-        pressAnim(back); back.setOnClickListener { openPicker() }
+        back.setOnClickListener { openPicker() }
         head.addView(back); head.addView(label("Kirim ke siapa?", 23f, true))
         root.addView(head)
 
@@ -443,6 +791,7 @@ class MainActivity : Activity() {
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         root.addView(smallLink("Tidak ketemu? Cara lain") { showOtherWays(forReceive = false) })
+        peersSignature = "\u0000"
         setScreen(Screen.RADAR, root)
         renderPeers()
         startDiscovery()
@@ -450,6 +799,11 @@ class MainActivity : Activity() {
 
     private fun renderPeers() {
         if (screen != Screen.RADAR || !::radarPeers.isInitialized) return
+        // Daftar sama = jangan bangun ulang (animasi radar tidak restart).
+        val signature = peers.joinToString("|") { it.name + "@" + it.host }
+        if (signature == peersSignature && radarPeers.childCount > 0) return
+        peersSignature = signature
+        stopPulses(); pulseRings.clear()
         radarPeers.removeAllViews()
         if (peers.isEmpty()) {
             radarPeers.addView(avatarCircle("🔎", "#AED6F1", 92))
@@ -465,7 +819,7 @@ class MainActivity : Activity() {
             col.addView(n)
             val tap = label("tap untuk kirim", 13f, false, "#808B96"); tap.gravity = Gravity.CENTER
             col.addView(tap)
-            pressAnim(col); col.setOnClickListener { onPeerTapped(peer) }
+            col.setOnClickListener { onPeerTapped(peer) }
             radarPeers.addView(col)
         }
     }
@@ -493,6 +847,7 @@ class MainActivity : Activity() {
 
     private fun sendTo(host: String, port: Int, peerName: String, items: List<SendItem>) {
         try { ensureDiscovery().rememberPeer(peerName, host) } catch (e: Exception) { }
+        discovery?.setQuiet(true)  // transfer jalan: discovery santai
         TransferService.start(this)
         Thread {
             showOverlay(true, peerName)
@@ -510,7 +865,7 @@ class MainActivity : Activity() {
         val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL
         head.gravity = Gravity.CENTER_VERTICAL
         val back = label("‹", 34f, true, "#27AE60"); back.setPadding(dp(8), 0, dp(14), 0)
-        pressAnim(back); back.setOnClickListener { showHome() }
+        back.setOnClickListener { showHome() }
         head.addView(back); head.addView(label("Terima File", 23f, true))
         root.addView(head)
 
@@ -560,7 +915,8 @@ class MainActivity : Activity() {
             d.gravity = Gravity.CENTER; d.setPadding(0, dp(8), 0, dp(8)); box.addView(d)
             val dlg = AlertDialog.Builder(this).setView(box).setCancelable(false).create()
             box.addView(bigButton("✅  TERIMA", "#27AE60", 68) {
-                answer = true; dlg.dismiss(); showOverlay(false, senderName); latch.countDown() })
+                answer = true; dlg.dismiss(); discovery?.setQuiet(true)
+                showOverlay(false, senderName); latch.countDown() })
             box.addView(bigButton("Tolak", "#B03A2E", 56) {
                 answer = false; dlg.dismiss(); latch.countDown() })
             dlg.show()
@@ -701,6 +1057,8 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        synchronized(listingCache) { listingCache.clear() }
+        thumbFailed.clear()
         if (screen == Screen.PICK) renderPick()
         if (screen == Screen.RADAR || screen == Screen.RECEIVE) startDiscovery()
     }
@@ -737,12 +1095,13 @@ class MainActivity : Activity() {
             overlay.animate().alpha(1f).setDuration(250).start()
             ovAnimator?.cancel()
             ovAnimator = ObjectAnimator.ofFloat(ovAnim, "translationX", -dp(18).toFloat(), dp(18).toFloat()).apply {
-                duration = 650; repeatCount = ValueAnimator.INFINITE
+                duration = 900; repeatCount = ValueAnimator.INFINITE
                 repeatMode = ValueAnimator.REVERSE; start() }
         }
     }
 
     private fun hideOverlay() {
+        discovery?.setQuiet(false)
         runOnUiThread {
             ovAnimator?.cancel()
             overlay.animate().alpha(0f).setDuration(200)
@@ -752,6 +1111,7 @@ class MainActivity : Activity() {
     }
 
     private fun overlayDone(isSend: Boolean, success: Boolean, message: String) {
+        discovery?.setQuiet(false)
         runOnUiThread {
             ovAnimator?.cancel(); ovAnim.translationX = 0f
             ovAnim.text = if (success) "✅" else "❌"
@@ -774,8 +1134,13 @@ class MainActivity : Activity() {
 
     private fun transferListener(direction: String, otherName: String, isSend: Boolean): TransferListener =
         object : TransferListener {
+            @Volatile private var lastUiMs = 0L
             override fun onProgress(fileIndex: Int, totalFiles: Int, fileName: String,
                                     bytesDone: Long, bytesTotal: Long, speedBps: Long, etaSec: Long) {
+                // Throttle UI maks ~4x/detik (100% selalu lolos).
+                val now = System.currentTimeMillis()
+                if (bytesDone < bytesTotal && now - lastUiMs < 250) return
+                lastUiMs = now
                 runOnUiThread {
                     val pct = if (bytesTotal > 0) (bytesDone * 100 / bytesTotal).toInt() else 0
                     if (overlay.visibility != View.VISIBLE) showOverlay(isSend, otherName)
@@ -841,5 +1206,11 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             toast("Foldernya: $rel (buka lewat aplikasi File / Download)")
         }
+    }
+
+    private companion object {
+        val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif")
+        val VIDEO_EXTS = setOf("mp4", "mkv", "mov", "3gp", "webm", "avi")
+        const val LISTING_TTL_MS = 30_000L
     }
 }

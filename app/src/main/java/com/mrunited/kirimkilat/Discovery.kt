@@ -56,6 +56,20 @@ class Discovery(private val context: android.content.Context) {
 
     @Volatile
     private var udpRunning = false
+
+    /** True saat tersambung/transfer: broadcast & discovery diperlambat. */
+    @Volatile
+    private var quiet = false
+
+    fun setQuiet(value: Boolean) {
+        if (quiet == value) return
+        quiet = value
+        if (value) {
+            mainHandler.removeCallbacks(wifiDirectRediscover)
+        } else if (wifiDirectRunning && pendingConnectCallback == null) {
+            scheduleWifiDirectRediscover(REDISCOVER_DELAY_MS)
+        }
+    }
     private var udpListenSocket: DatagramSocket? = null
     private var udpSendSocket: DatagramSocket? = null
     private var udpListenThread: Thread? = null
@@ -176,18 +190,25 @@ class Discovery(private val context: android.content.Context) {
             udpSendSocket = socket
             val payload = "$PROTOCOL|$myName|$TRANSFER_PORT".toByteArray(Charsets.UTF_8)
             var round = 0
+            var targets: Set<InetAddress> = emptySet()
+            var targetsAtMs = 0L
             while (udpRunning) {
-                // Discovery agresif: broadcast umum + broadcast subnet tiap
-                // interface, interval awal 500ms lalu melambat ke 1,5 detik.
-                val targets = mutableSetOf(InetAddress.getByName("255.255.255.255"))
-                try {
-                    val ifaces = NetworkInterface.getNetworkInterfaces()
-                    while (ifaces.hasMoreElements()) {
-                        for (addr in ifaces.nextElement().interfaceAddresses) {
-                            addr.broadcast?.let { targets.add(it) }
+                // Target broadcast di-cache 30 detik: enumerasi interface
+                // tiap putaran itu mahal di HP lemah.
+                val nowMs = System.currentTimeMillis()
+                if (targets.isEmpty() || nowMs - targetsAtMs > 30_000L) {
+                    val fresh = mutableSetOf(InetAddress.getByName("255.255.255.255"))
+                    try {
+                        val ifaces = NetworkInterface.getNetworkInterfaces()
+                        while (ifaces.hasMoreElements()) {
+                            for (addr in ifaces.nextElement().interfaceAddresses) {
+                                addr.broadcast?.let { fresh.add(it) }
+                            }
                         }
-                    }
-                } catch (e: Exception) { }
+                    } catch (e: Exception) { }
+                    targets = fresh
+                    targetsAtMs = nowMs
+                }
                 for (target in targets) {
                     try {
                         socket.send(DatagramPacket(payload, payload.size, target, UDP_PORT))
@@ -198,8 +219,17 @@ class Discovery(private val context: android.content.Context) {
                     }
                 }
                 expireUdpPeers()
+                // Backoff santai: cepat di awal (ketemu teman), lalu melambat.
+                // Saat transfer (quiet) cukup 4 detik sekali.
+                val delayMs = when {
+                    quiet -> 4000L
+                    round < 2 -> 500L
+                    round < 4 -> 1000L
+                    round < 6 -> 2000L
+                    else -> BROADCAST_INTERVAL_MS
+                }
                 try {
-                    Thread.sleep(if (round < 10) 500L else BROADCAST_INTERVAL_MS)
+                    Thread.sleep(delayMs)
                 } catch (e: InterruptedException) {
                     break
                 }
@@ -277,7 +307,7 @@ class Discovery(private val context: android.content.Context) {
 
     private var wifiDirectRetryAttempts = 0
     private val wifiDirectRediscover = Runnable {
-        if (wifiDirectRunning && pendingConnectCallback == null) {
+        if (wifiDirectRunning && !quiet && pendingConnectCallback == null) {
             discoverWifiDirectPeers()
         }
     }
@@ -293,6 +323,7 @@ class Discovery(private val context: android.content.Context) {
      */
     @Suppress("UNUSED_PARAMETER")
     fun startWifiDirect(deviceName: String) {
+        if (wifiDirectRunning && p2pChannel != null) return  // sudah jalan, jangan ulangi
         wifiDirectRunning = true
         if (!initWifiP2p()) return
         log("Mencari peer WiFi Direct (nama tampil mengikuti nama perangkat sistem)...")
@@ -492,8 +523,8 @@ class Discovery(private val context: android.content.Context) {
                     // (2, 4, 8, lalu maks 16 detik) selama masih aktif.
                     wifiDirectRetryAttempts++
                     val delay = minOf(
-                        2000L shl minOf(wifiDirectRetryAttempts - 1, 3),
-                        16000L
+                        4000L shl minOf(wifiDirectRetryAttempts - 1, 3),
+                        30000L
                     )
                     log("Pencarian WiFi Direct gagal (kode $reason), coba lagi otomatis...")
                     scheduleWifiDirectRediscover(delay)
@@ -729,7 +760,17 @@ class Discovery(private val context: android.content.Context) {
         return null
     }
 
-    private fun localIpv4Addresses(): Set<String> = ipv4ByInterface().values.toSet()
+    @Volatile private var cachedLocalIps: Set<String> = emptySet()
+    @Volatile private var cachedLocalIpsAtMs = 0L
+
+    private fun localIpv4Addresses(): Set<String> {
+        val now = System.currentTimeMillis()
+        if (cachedLocalIps.isEmpty() || now - cachedLocalIpsAtMs > 10_000L) {
+            cachedLocalIps = ipv4ByInterface().values.toSet()
+            cachedLocalIpsAtMs = now
+        }
+        return cachedLocalIps
+    }
 
     /** Nama interface -> alamat IPv4 pertama yang bukan loopback/link-local. */
     private fun ipv4ByInterface(): Map<String, String> {
@@ -829,8 +870,8 @@ class Discovery(private val context: android.content.Context) {
         const val PROTOCOL = "KIRIMKILAT1"
         const val TRANSFER_PORT = 47821
         const val UDP_PORT = 47822
-        const val BROADCAST_INTERVAL_MS = 1500L
-        const val PEER_EXPIRY_MS = 6000L
+        const val BROADCAST_INTERVAL_MS = 4000L
+        const val PEER_EXPIRY_MS = 12000L  // > interval broadcast maks
         const val REDISCOVER_DELAY_MS = 30000L
         const val VIA_WIFI = "WiFi sama"
         const val VIA_WIFI_DIRECT = "WiFi Direct"
